@@ -307,8 +307,6 @@ restart, no rebuild). Without that file the built-in `assist/rules.js` is used:
 | Rule | Trigger |
 |---|---|
 | Bug triage: add `bug` label, priority ≥ high | task created with a title starting `Bug:` / `fix:` |
-| Assign the creator when nobody is assigned | task created with no assignee |
-| Comment when a task is completed | task goes from not done → done |
 | Flag urgent tasks without a due date (`needs-due-date`) | priority ≥ urgent, no due date |
 
 Each rule is `{ name, on, when(ctx), then(ctx) }` — see the header of

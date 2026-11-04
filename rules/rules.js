@@ -29,24 +29,6 @@ export default [
     },
   },
   {
-    name: 'Assign the creator when nobody is assigned',
-    on: 'task.created',
-    when: ({ task, doer }) => doer && !(task.assignees?.length),
-    then: async ({ task, doer, api }) => {
-      await api.assign(task.id, doer.id);
-      return `assigned to ${doer.username}`;
-    },
-  },
-  {
-    name: 'Comment when a task is completed',
-    on: 'task.updated',
-    when: ({ task, previous }) => task.done && previous && !previous.done,
-    then: async ({ task, doer, api }) => {
-      await api.comment(task.id, `<p>✅ Marked done by <strong>${doer?.name || doer?.username || 'someone'}</strong>.</p>`);
-      return 'completion comment added';
-    },
-  },
-  {
     name: 'Flag urgent tasks without a due date',
     on: ['task.created', 'task.updated'],
     // Vikunja reports "no due date" as 0001-01-01T00:00:00Z.
