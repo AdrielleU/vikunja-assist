@@ -359,3 +359,10 @@ org) are not visible to the admin, so automations don't run there.
   if people had connected Google Calendar, they run `vk google connect` again.
 - `--force-recreate` fails with `container_name:` set; recreate with
   `podman rm -f <container> && podman-compose up -d`.
+
+## License
+
+MIT -- see [LICENSE](LICENSE). This covers our code only. [Vikunja](https://vikunja.io)
+is AGPL-3.0; the `vikunja-assist` image includes Vikunja's unmodified CLI binary
+(from the official `vikunja/vikunja` image), whose source is at
+https://github.com/go-vikunja/vikunja.
