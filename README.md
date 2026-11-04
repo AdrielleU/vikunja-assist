@@ -22,6 +22,7 @@ keys. Runs on **podman-compose or docker compose**; every image is pinned.
 ## Start
 
 ```bash
+podman network create network_container   # once per host (shared with other stacks; skip if it exists)
 cp .env.example .env && chmod 600 .env
 # fill VIKUNJA_ADMIN_PASSWORD, VIKUNJA_SECRET, POSTGRES_PASSWORD, WEBHOOK_SECRET,
 #      ASSIST_DB_PASSWORD (openssl rand -hex 32)

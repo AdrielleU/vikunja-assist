@@ -24,8 +24,9 @@
 # Start order: both dbs -> vikunja -> vikunja-assist.
 #
 # Self-contained and host-agnostic: every setting comes from .env, all state is
-# bind-mounted under ./data (no named volumes), the stack creates its own
-# network. Works with podman-compose or docker compose.
+# bind-mounted under ./data (no named volumes), and it joins the shared
+# network_container (create it once: podman network create network_container).
+# Works with podman-compose or docker compose.
 #
 # First run:  cp .env.example .env   # fill the secrets (openssl rand -hex 32)
 #             podman-compose up -d     # pulls the images, nothing to build
@@ -48,7 +49,7 @@ x-vikunja-env: &vikunja-env
   VIKUNJA_FILES_BASEPATH: /app/vikunja/files
   VIKUNJA_WEBHOOKS_ENABLED: "true"
   # Webhooks to private addresses are blocked by default (SSRF guard).
-  # vikunja-assist is on the private stack network, so this must be on.
+  # vikunja-assist is on the shared network_container, so this must be on.
   # Acceptable for a single-tenant, self-hosted stack.
   VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS: "true"
 
@@ -64,7 +65,9 @@ services:
     user: "0:0"
     ports:
       - "${VIKUNJA_PORT:-19301}:3456"
-    networks: [manageprojects]
+    networks:
+      network_container:
+        aliases: [vikunja]
     environment: *vikunja-env
     volumes:
       # Task attachments. :Z relabels for SELinux; a no-op where SELinux is off.
@@ -86,8 +89,10 @@ services:
     image: docker.io/library/postgres:17.11-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
     container_name: vikunja-db
     restart: unless-stopped
-    # No ports: reachable on the stack network only.
-    networks: [manageprojects]
+    # No ports: reachable only from containers on network_container.
+    networks:
+      network_container:
+        aliases: [vikunja-db]
     environment:
       TZ: ${TZ:-UTC}
       POSTGRES_DB: vikunja
@@ -110,7 +115,9 @@ services:
     image: docker.io/library/postgres:17.11-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
     container_name: vikunja-assist-db
     restart: unless-stopped
-    networks: [manageprojects]
+    networks:
+      network_container:
+        aliases: [vikunja-assist-db]
     environment:
       TZ: ${TZ:-UTC}
       POSTGRES_DB: assist
@@ -135,10 +142,12 @@ services:
     restart: unless-stopped
     user: "0:0"   # see vikunja: keeps ./data owned by you under rootless podman
     # Host port: `vk google ...` and the admin checks (scripts/assist.sh).
-    # Vikunja delivers webhooks to it over the stack network.
+    # Vikunja delivers webhooks to it over network_container.
     ports:
       - "${ASSIST_PORT:-19302}:8080"
-    networks: [manageprojects]
+    networks:
+      network_container:
+        aliases: [vikunja-assist]
     environment:
       <<: *vikunja-env
       VIKUNJA_URL: http://vikunja:3456
@@ -176,5 +185,11 @@ services:
         condition: service_healthy
 
 networks:
-  manageprojects:
-    name: manageprojects
+  network_container:
+    name: network_container
+    # Shared with the other stacks on this host, so it is created ONCE out of
+    # band and compose only joins it (DNS must stay on: the containers find
+    # each other by name -- vikunja-db, vikunja, vikunja-assist-db, vikunja-assist):
+    #   podman network create network_container
+    # Without that the stack fails to start with "network not found".
+    external: true
