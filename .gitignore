@@ -1,0 +1,10 @@
+# All container state (bind mounts): Postgres, attachments, automation logs.
+data/
+# All configuration and secrets.
+.env
+# Project-scoped Claude Code MCP config holds the token (MCP_SCOPE=project).
+.mcp.json
+# Backups (scripts/backup-app.sh default dir): database dumps hold password hashes.
+backups/
+# Python bytecode (py_compile of cli/vk)
+__pycache__/

@@ -1,0 +1,180 @@
+# Vikunja -- self-hosted project management (list / table / kanban / gantt),
+# plus vikunja-assist, our add-on: orgs/people from workspace.yml, per-person
+# API keys (for `vk`, scripts, Claude Code / MCP), webhook rules and Google
+# Calendar sync.
+#
+#   * vikunja            the app: web UI, REST API (/api/v1) and MCP server
+#                        (/api/v2/mcp) in one Go binary.
+#   * vikunja-db         Vikunja's PostgreSQL. Not SQLite: with people, AI
+#                        clients and the automation bot writing at once,
+#                        SQLite mode rejects concurrent writes ("database is
+#                        locked" -> HTTP 500).
+#   * vikunja-assist     OURS, one image (./assist). On every start it runs
+#                        setup -- admin, bot, tokens, workspace.yml; anything
+#                        that exists is left alone -- then serves webhooks,
+#                        rules and the /google API. Setup problems are logged,
+#                        never fatal: the service starts anyway.
+#   * vikunja-assist-db  OUR PostgreSQL (same image as vikunja-db), so our
+#                        data never mixes with Vikunja's.
+#
+# Every image is pinned. To upgrade Vikunja: bump the vikunja tag here AND in
+# assist/Containerfile (its CLI must match), release a new vikunja-assist
+# (git tag vX.Y.Z && git push --tags), then bump its tag here.
+#
+# Start order: both dbs -> vikunja -> vikunja-assist.
+#
+# Self-contained and host-agnostic: every setting comes from .env, all state is
+# bind-mounted under ./data (no named volumes), the stack creates its own
+# network. Works with podman-compose or docker compose.
+#
+# First run:  cp .env.example .env   # fill the secrets (openssl rand -hex 32)
+#             podman-compose up -d     # pulls the images, nothing to build
+#             podman-compose logs vikunja-assist   # setup report, new logins
+# Change people/orgs/projects: edit workspace.yml, then ./scripts/apply-workspace.sh
+
+# Shared by vikunja and vikunja-assist (whose Vikunja CLI talks to the DB directly).
+x-vikunja-env: &vikunja-env
+  TZ: ${TZ:-UTC}
+  VIKUNJA_SERVICE_PUBLICURL: ${VIKUNJA_PUBLIC_URL:-http://localhost:19301/}
+  VIKUNJA_SERVICE_SECRET: ${VIKUNJA_SECRET:?set VIKUNJA_SECRET in .env}
+  VIKUNJA_SERVICE_TIMEZONE: ${TZ:-UTC}
+  # Accounts are created by an admin, not by whoever finds the login page.
+  VIKUNJA_SERVICE_ENABLEREGISTRATION: "false"
+  VIKUNJA_DATABASE_TYPE: postgres
+  VIKUNJA_DATABASE_HOST: vikunja-db
+  VIKUNJA_DATABASE_DATABASE: vikunja
+  VIKUNJA_DATABASE_USER: vikunja
+  VIKUNJA_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  VIKUNJA_FILES_BASEPATH: /app/vikunja/files
+  VIKUNJA_WEBHOOKS_ENABLED: "true"
+  # Webhooks to private addresses are blocked by default (SSRF guard).
+  # vikunja-assist is on the private stack network, so this must be on.
+  # Acceptable for a single-tenant, self-hosted stack.
+  VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS: "true"
+
+services:
+  vikunja:
+    image: docker.io/vikunja/vikunja:2.7.1
+    container_name: vikunja
+    restart: unless-stopped
+    # The image defaults to USER 1000. Under rootless podman that maps to a
+    # subuid that cannot write a bind mount owned by you; container root maps
+    # back to your own uid, so ./data stays owned by you. (Under rootful
+    # docker, files will be root-owned instead -- harmless, but note it.)
+    user: "0:0"
+    ports:
+      - "${VIKUNJA_PORT:-19301}:3456"
+    networks: [manageprojects]
+    environment: *vikunja-env
+    volumes:
+      # Task attachments. :Z relabels for SELinux; a no-op where SELinux is off.
+      - ./data/vikunja/files:/app/vikunja/files:Z
+    healthcheck:
+      # The image is FROM scratch (no shell, no curl), but the binary ships
+      # its own `healthcheck` subcommand that makes a real HTTP request.
+      test: ["CMD", "/app/vikunja/vikunja", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      vikunja-db:
+        condition: service_healthy
+
+  vikunja-db:
+    # Tag for humans, digest for reproducibility.
+    image: docker.io/library/postgres:17.11-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    container_name: vikunja-db
+    restart: unless-stopped
+    # No ports: reachable on the stack network only.
+    networks: [manageprojects]
+    environment:
+      TZ: ${TZ:-UTC}
+      POSTGRES_DB: vikunja
+      POSTGRES_USER: vikunja
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      # Postgres needs a LOCAL disk: on NFS/CIFS it can't chown its data dir
+      # ("chown: Operation not permitted") and must not run there anyway.
+      # If this folder sits on a network share, set VIKUNJA_DB_DIR in .env.
+      - ${VIKUNJA_DB_DIR:-./data/postgres}:/var/lib/postgresql/data:Z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vikunja -d vikunja"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+
+  vikunja-assist-db:
+    # Same image as vikunja-db: one Postgres version to know and patch.
+    image: docker.io/library/postgres:17.11-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    container_name: vikunja-assist-db
+    restart: unless-stopped
+    networks: [manageprojects]
+    environment:
+      TZ: ${TZ:-UTC}
+      POSTGRES_DB: assist
+      POSTGRES_USER: assist
+      POSTGRES_PASSWORD: ${ASSIST_DB_PASSWORD:?set ASSIST_DB_PASSWORD in .env}
+    volumes:
+      # Local disk, like vikunja-db (see there).
+      - ${ASSIST_DB_DIR:-./data/assist-db}:/var/lib/postgresql/data:Z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assist -d assist"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  vikunja-assist:
+    # Published from ./assist by .github/workflows/release.yml (push a v* tag).
+    # Bundles Vikunja's 2.7.1 CLI -- keep in step with the vikunja image above.
+    # Developing ./assist? Build it under this same name:
+    #   podman build -t ghcr.io/adrielleu/vikunja-assist:1.0.0 assist
+    image: ghcr.io/adrielleu/vikunja-assist:1.0.0
+    container_name: vikunja-assist
+    restart: unless-stopped
+    user: "0:0"   # see vikunja: keeps ./data owned by you under rootless podman
+    # Host port: `vk google ...` and the admin checks (scripts/assist.sh).
+    # Vikunja delivers webhooks to it over the stack network.
+    ports:
+      - "${ASSIST_PORT:-19302}:8080"
+    networks: [manageprojects]
+    environment:
+      <<: *vikunja-env
+      VIKUNJA_URL: http://vikunja:3456
+      VIKUNJA_PUBLIC_URL: ${VIKUNJA_PUBLIC_URL:-http://localhost:19301/}
+      VIKUNJA_ADMIN_USER: ${VIKUNJA_ADMIN_USER:?set VIKUNJA_ADMIN_USER in .env}
+      VIKUNJA_ADMIN_EMAIL: ${VIKUNJA_ADMIN_EMAIL:-}
+      VIKUNJA_ADMIN_PASSWORD: ${VIKUNJA_ADMIN_PASSWORD:?set VIKUNJA_ADMIN_PASSWORD in .env}
+      BOT_USERNAME: ${BOT_USERNAME:-bot-automation}
+      SETUP_DEMO: ${SETUP_DEMO:-false}
+      WORKSPACE_FILE: /config/workspace.yml
+      WEBHOOK_TARGET: http://vikunja-assist:8080/webhook
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET in .env}
+      ASSIST_DB_HOST: vikunja-assist-db
+      ASSIST_DB_PASSWORD: ${ASSIST_DB_PASSWORD:?set ASSIST_DB_PASSWORD in .env}
+      # Google Calendar sync -- off unless both are set. See README.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_SYNC_MINUTES: ${GOOGLE_SYNC_MINUTES:-5}
+    volumes:
+      - ./workspace.yml:/config/workspace.yml:ro,z
+      # Your rules (rules/rules.js); hot-reloads on save, no restart.
+      - ./rules:/rules:ro,z
+      # tokens.json, users/<name>.txt (new logins), audit logs.
+      - ./data/assist:/data:Z
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 240s   # setup runs first (waits up to 3 min for Vikunja)
+    depends_on:
+      vikunja:
+        condition: service_healthy
+      vikunja-assist-db:
+        condition: service_healthy
+
+networks:
+  manageprojects:
+    name: manageprojects

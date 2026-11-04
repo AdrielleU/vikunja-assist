@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""vk -- command-line client for this Vikunja instance, using YOUR OWN key.
+
+Everything runs as you: you see only your orgs and projects, can do only what
+your role allows, and every change shows your name (automations run on it too).
+
+SETUP (once)
+  vk login                      asks for the server URL and your key (tk_...),
+                                checks them, saves to ~/.config/vk/config.json (mode 600)
+  Your key is the tk_... token from your account handout, or make one in the
+  web UI: Settings -> API Tokens.
+
+COMMANDS
+  vk check                      server reachable? key valid? who am I?
+  vk whoami
+  vk projects                   your projects as a tree, with ids
+  vk project add NAME [--parent PROJECT]
+
+  vk tasks  [-p PROJECT] [--mine] [--overdue] [--done|--all] [-s TEXT]
+  vk show   ID                  details + comments
+  vk add    "TITLE" -p PROJECT [--due DATE] [--priority P] [--desc TEXT]
+                               [--assign USER]... [--label NAME]...
+  vk edit   ID [--title T] [--due DATE|none] [--priority P] [--desc TEXT]
+  vk done   ID...               vk undone ID...
+  vk assign ID USER             vk unassign ID USER
+  vk label  ID NAME             (creates the label if it doesn't exist)
+  vk comment ID "TEXT"
+  vk rm     ID [-y]
+
+  vk google connect [--paste]   put your tasks in your Google Calendar (opens Google sign-in)
+  vk google status | sync       connection + last sync; sync now
+  vk google disconnect [--delete-calendar]
+
+  PROJECT  id, name, or path  (AcmeCorp, "BetaLabs/Website", 12)
+  DATE     YYYY-MM-DD, today, tomorrow, +3d, +2w, none
+  P        unset low medium high urgent now   (or 0-5)
+
+OPTIONS (any command)
+  --json   machine-readable output        -h/--help   help for a command
+
+ENVIRONMENT (override the config file -- handy for scripts / CI)
+  VK_URL=http://server:19301   VK_TOKEN=tk_...   VK_CONFIG=/path/to/config.json
+  VK_AUTOMATIONS_URL=http://server:19302   (default: VK_URL with port 19302)
+
+EXIT CODES  0 ok, 1 error (message on stderr), 2 bad usage
+
+EXAMPLES
+  vk tasks --mine --overdue
+  vk add "Send March invoices" -p AcmeCorp --due friday --priority high
+  vk add "Fix: login page 500" -p BetaLabs/Website --assign alice
+  vk done 42 43
+  vk tasks -p AcmeCorp --json | jq '.[].title'
+  vk google connect                    # then: tasks assigned to you, with a due date, show up in a
+                                       # "Vikunja" calendar in your Google account and stay in sync
+"""
+import argparse
+import base64
+import hashlib
+import http.server
+import secrets
+import threading
+import webbrowser
+import datetime as dt
+import getpass
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+NO_DATE = "0001-01-01T00:00:00Z"
+PRIORITIES = {"unset": 0, "low": 1, "medium": 2, "high": 3, "urgent": 4, "now": 5}
+PRIO_NAME = {v: k for k, v in PRIORITIES.items()}
+CONFIG = os.environ.get("VK_CONFIG") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "vk", "config.json")
+TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+class VkError(Exception):
+    pass
+
+
+def c(text, code):
+    return f"\033[{code}m{text}\033[0m" if TTY else str(text)
+
+
+# ---------------------------------------------------------------- config / http
+def load_config():
+    cfg = {}
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        pass
+    except ValueError as e:
+        raise VkError(f"{CONFIG} is not valid JSON: {e}")
+    cfg["url"] = os.environ.get("VK_URL") or cfg.get("url")
+    cfg["token"] = os.environ.get("VK_TOKEN") or cfg.get("token")
+    cfg["automations_url"] = os.environ.get("VK_AUTOMATIONS_URL") or cfg.get("automations_url")
+    return cfg
+
+
+def automations_url(cfg):
+    if cfg.get("automations_url"):
+        return base_url(cfg["automations_url"])
+    u = urllib.parse.urlsplit(base_url(cfg.get("url")))
+    return f"http://{u.hostname}:19302"   # same server, automations port; behind a proxy set automations_url
+
+
+def base_url(url):
+    url = (url or "").strip().rstrip("/")
+    url = re.sub(r"/api/v[12](/mcp)?$", "", url)
+    if url and not re.match(r"^https?://", url):
+        url = "http://" + url
+    return url
+
+
+class Api:
+    def __init__(self, url, token, automations=None):
+        if not url or not token:
+            raise VkError("not logged in -- run `vk login` (or set VK_URL and VK_TOKEN)")
+        self.url, self.token = base_url(url), token
+        self.automations = automations
+
+    def auto(self, method, path, body=None, auth=True):
+        """Call the vikunja-assist service (Google Calendar sync) as you."""
+        req = urllib.request.Request(
+            f"{self.automations}{path}", method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {self.token}"} if auth else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = r.read()
+                return json.loads(data) if data else None
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read()).get("error", "")
+            except Exception:
+                msg = ""
+            raise VkError(f"{msg or f'HTTP {e.code}'} ({self.automations}{path})")
+        except urllib.error.URLError as e:
+            raise VkError(f"cannot reach the automations service at {self.automations}: {e.reason} "
+                          "(port 19302 must be open on the server; or set automations_url with `vk login --automations-url`)")
+
+    def call(self, method, path, body=None, version="v1", raw=False):
+        req = urllib.request.Request(
+            f"{self.url}/api/{version}{path}", method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+                parsed = json.loads(data) if data else None
+                return (parsed, r.headers) if raw else parsed
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read()).get("message", "")
+            except Exception:
+                msg = ""
+            hint = {401: "your key is invalid, expired, or lacks permission for this",
+                    403: "not allowed -- your role in this org doesn't permit it",
+                    404: "not found (or not visible to you)"}.get(e.code, "")
+            raise VkError(f"{method} {path}: HTTP {e.code} {msg}{' -- ' + hint if hint else ''}")
+        except urllib.error.URLError as e:
+            raise VkError(f"cannot reach {self.url}: {e.reason}")
+
+    def all(self, path, params=None):
+        """GET every page of a list endpoint."""
+        out, page = [], 1
+        while True:
+            q = urllib.parse.urlencode({**(params or {}), "page": page, "per_page": 50})
+            items, headers = self.call("GET", f"{path}?{q}", raw=True)
+            out += items or []
+            if page >= int(headers.get("x-pagination-total-pages") or 1):
+                return out
+            page += 1
+
+
+# ---------------------------------------------------------------- helpers
+def parse_date(s):
+    if s is None:
+        return None
+    s = s.strip().lower()
+    if s in ("none", "clear", "-"):
+        return NO_DATE
+    today = dt.date.today()
+    days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    if s == "today":
+        d = today
+    elif s == "tomorrow":
+        d = today + dt.timedelta(days=1)
+    elif s in days:
+        d = today + dt.timedelta(days=(days.index(s) - today.weekday()) % 7 or 7)
+    elif m := re.fullmatch(r"\+(\d+)([dw])", s):
+        d = today + dt.timedelta(days=int(m[1]) * (7 if m[2] == "w" else 1))
+    else:
+        try:
+            d = dt.date.fromisoformat(s)
+        except ValueError:
+            raise VkError(f'bad date "{s}" -- use YYYY-MM-DD, today, tomorrow, friday, +3d, +2w or none')
+    # End of that day, local time.
+    return dt.datetime.combine(d, dt.time(23, 59, 59)).astimezone().isoformat()
+
+
+def parse_priority(s):
+    if s is None:
+        return None
+    if s.isdigit() and 0 <= int(s) <= 5:
+        return int(s)
+    if s.lower() in PRIORITIES:
+        return PRIORITIES[s.lower()]
+    raise VkError(f'bad priority "{s}" -- use {", ".join(PRIORITIES)} or 0-5')
+
+
+def has_due(t):
+    return bool(t.get("due_date")) and not t["due_date"].startswith("0001")
+
+
+def due_text(t):
+    if not has_due(t):
+        return ""
+    d = dt.datetime.fromisoformat(t["due_date"].replace("Z", "+00:00")).astimezone().date()
+    s = d.isoformat()
+    if not t.get("done") and d < dt.date.today():
+        return c(s, "31")
+    return c(s, "33") if d == dt.date.today() else s
+
+
+def overdue(t):
+    if t.get("done") or not has_due(t):
+        return False
+    return dt.datetime.fromisoformat(t["due_date"].replace("Z", "+00:00")) < dt.datetime.now(dt.timezone.utc)
+
+
+def table(rows, headers):
+    if not rows:
+        return
+    strip = lambda s: re.sub(r"\033\[[0-9;]*m", "", str(s))
+    widths = [max(len(strip(h)), *(len(strip(r[i])) for r in rows)) for i, h in enumerate(headers)]
+    pad = lambda s, w: str(s) + " " * (w - len(strip(s)))
+    print(c("  ".join(pad(h, w) for h, w in zip(headers, widths)).rstrip(), "1"))
+    for r in rows:
+        print("  ".join(pad(x, w) for x, w in zip(r, widths)).rstrip())
+
+
+def emit(args, data, human):
+    if args.json:
+        print(json.dumps(data, indent=2, default=str))
+    else:
+        human()
+
+
+# ---------------------------------------------------------------- lookups
+class Ctx:
+    def __init__(self, api):
+        self.api = api
+        self._projects = None
+
+    def projects(self):
+        if self._projects is None:
+            ps = [p for p in self.api.all("/projects") if p["id"] > 0]   # <0 = saved filters
+            byid = {p["id"]: p for p in ps}
+            for p in ps:
+                parts, q = [], p
+                while q:
+                    parts.insert(0, q["title"])
+                    q = byid.get(q.get("parent_project_id"))
+                p["path"] = "/".join(parts)
+            self._projects = ps
+        return self._projects
+
+    def project(self, ref):
+        ps = self.projects()
+        if str(ref).isdigit():
+            for p in ps:
+                if p["id"] == int(ref):
+                    return p
+        low = str(ref).lower().strip("/")
+        hits = [p for p in ps if p["path"].lower() == low] or \
+               [p for p in ps if p["title"].lower() == low]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise VkError(f'"{ref}" matches several projects: ' +
+                          ", ".join(f'{p["path"]} (id {p["id"]})' for p in hits) + " -- use the path or id")
+        raise VkError(f'no project "{ref}" -- see `vk projects`')
+
+    def descendants(self, pid):
+        ids, todo = {pid}, [pid]
+        while todo:
+            cur = todo.pop()
+            for p in self.projects():
+                if p.get("parent_project_id") == cur and p["id"] not in ids:
+                    ids.add(p["id"]); todo.append(p["id"])
+        return ids
+
+    def user(self, name):
+        users = self.api.call("GET", f"/users?s={urllib.parse.quote(name)}") or []
+        for u in users:
+            if u["username"].lower() == name.lower():
+                return u
+        raise VkError(f'no user "{name}" (exact username, and they must share a project with you)')
+
+    def task(self, tid):
+        if not str(tid).lstrip("#").isdigit():
+            raise VkError(f'"{tid}" is not a task id -- see `vk tasks`')
+        return self.api.call("GET", f"/tasks/{str(tid).lstrip('#')}")
+
+    def update(self, tid, **changes):
+        # POST /tasks/{id} replaces the whole task, so send the current one back with the changes.
+        t = self.task(tid)
+        t.update({k: v for k, v in changes.items() if v is not None})
+        return self.api.call("POST", f"/tasks/{t['id']}", t)
+
+    def me(self):
+        try:
+            return self.api.call("GET", "/user")
+        except VkError as e:
+            if "HTTP 401" in str(e):
+                raise VkError("this key can't read your profile (older key without the `user` permission) -- "
+                              "make a new one in Settings -> API Tokens, or ask the admin")
+            raise
+
+
+def task_row(ctx, t):
+    pmap = {p["id"]: p["path"] for p in ctx.projects()}
+    return [c(t["id"], "36"), c("✓", "32") if t.get("done") else "·",
+            PRIO_NAME.get(t.get("priority") or 0, t.get("priority")) if t.get("priority") else "",
+            due_text(t), pmap.get(t["project_id"], t["project_id"]), t["title"],
+            ",".join(a["username"] for a in t.get("assignees") or []),
+            ",".join(l["title"] for l in t.get("labels") or [])]
+
+
+TASK_HEADERS = ["ID", "", "PRI", "DUE", "PROJECT", "TITLE", "ASSIGNED", "LABELS"]
+
+
+# ---------------------------------------------------------------- commands
+def cmd_login(args):
+    cfg = load_config()
+    url = base_url(args.url or input(f"Server URL [{cfg.get('url') or 'http://server:19301'}]: ").strip() or cfg.get("url"))
+    token = args.token or getpass.getpass("Your key (tk_..., input hidden): ").strip()
+    if not url or not token:
+        raise VkError("need both a URL and a key")
+    api = Api(url, token)
+    api.call("GET", "/token/test", version="v2")
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    fd = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"url": url, "token": token, **({"automations_url": base_url(args.automations_url)} if args.automations_url else {})}, f, indent=2)
+    os.chmod(CONFIG, 0o600)
+    try:
+        who = Ctx(api).me()["username"]
+    except VkError:
+        who = "(key valid)"
+    print(f"logged in to {url} as {who} -- saved to {CONFIG}")
+
+
+def cmd_check(args, ctx):
+    api, out, ok = ctx.api, {}, True
+    def line(name, good, detail):
+        nonlocal ok
+        ok &= good
+        out[name] = {"ok": good, "detail": detail}
+        if not args.json:
+            print(f"{c('✓', '32') if good else c('✗', '31')} {name:<9} {detail}")
+    try:
+        info = api.call("GET", "/info")
+        line("server", True, f"{api.url} (Vikunja {info.get('version', '?')})")
+    except VkError as e:
+        line("server", False, str(e))
+        return emit(args, out, lambda: None) or 1
+    try:
+        api.call("GET", "/token/test", version="v2")
+        line("key", True, "valid")
+    except VkError as e:
+        line("key", False, str(e))
+        return emit(args, out, lambda: None) or 1
+    try:
+        me = ctx.me()
+        line("user", True, f"{me['username']}" + (f" ({me['name']})" if me.get("name") else ""))
+    except VkError as e:
+        line("user", False, str(e))
+    try:
+        tops = [p["title"] for p in ctx.projects() if not p.get("parent_project_id")]
+        line("projects", True, f"{len(ctx.projects())} visible; top level: {', '.join(tops)}")
+    except VkError as e:
+        line("projects", False, str(e))
+    if args.json:
+        print(json.dumps(out, indent=2))
+    return 0 if ok else 1
+
+
+def cmd_whoami(args, ctx):
+    me = ctx.me()
+    data = {k: me.get(k) for k in ("id", "username", "name", "email")} | {"server": ctx.api.url}
+    emit(args, data, lambda: print(f"{me['username']}{' (' + me['name'] + ')' if me.get('name') else ''} on {ctx.api.url}"))
+
+
+def cmd_projects(args, ctx):
+    ps = sorted(ctx.projects(), key=lambda p: p["path"].lower())
+    def human():
+        for p in ps:
+            depth = p["path"].count("/")
+            name = p["title"] if depth else c(p["title"], "1")
+            arch = c(" (archived)", "2") if p.get("is_archived") else ""
+            print(f"{c(str(p['id']).rjust(4), '36')}  {'  ' * depth}{name}{arch}")
+    emit(args, [{"id": p["id"], "path": p["path"], "title": p["title"],
+                 "parent_id": p.get("parent_project_id") or None, "archived": p.get("is_archived")} for p in ps], human)
+
+
+def cmd_project_add(args, ctx):
+    body = {"title": args.name}
+    if args.parent:
+        body["parent_project_id"] = ctx.project(args.parent)["id"]
+    p = ctx.api.call("PUT", "/projects", body)
+    emit(args, p, lambda: print(f"created project {c(p['id'], '36')} {p['title']}"))
+
+
+def cmd_tasks(args, ctx):
+    filters = []
+    if not (args.all or args.done):
+        filters.append("done = false")
+    elif args.done:
+        filters.append("done = true")
+    if args.project:
+        ids = ctx.descendants(ctx.project(args.project)["id"])
+        filters.append(f"project in {', '.join(map(str, sorted(ids)))}")
+    params = {"filter": " && ".join(filters)} if filters else {}
+    if args.search:
+        params["s"] = args.search
+    tasks = ctx.api.all("/tasks", params)
+    if args.mine:
+        me = ctx.me()["username"]
+        tasks = [t for t in tasks if any(a["username"] == me for a in t.get("assignees") or [])]
+    if args.overdue:
+        tasks = [t for t in tasks if overdue(t)]
+    far = "9999"
+    tasks.sort(key=lambda t: (bool(t.get("done")), t["due_date"] if has_due(t) else far, -(t.get("priority") or 0), t["id"]))
+    def human():
+        if not tasks:
+            print("no tasks")
+        table([task_row(ctx, t) for t in tasks], TASK_HEADERS)
+    emit(args, tasks, human)
+
+
+def cmd_show(args, ctx):
+    t = ctx.task(args.id)
+    comments = ctx.api.call("GET", f"/tasks/{t['id']}/comments") or []
+    def human():
+        pmap = {p["id"]: p["path"] for p in ctx.projects()}
+        print(c(f"#{t['id']}  {t['title']}", "1"))
+        rows = [("project", pmap.get(t["project_id"], t["project_id"])),
+                ("status", "done" if t.get("done") else "open"),
+                ("priority", PRIO_NAME.get(t.get("priority") or 0, "")),
+                ("due", due_text(t) or "-"),
+                ("assigned", ", ".join(a["username"] for a in t.get("assignees") or []) or "-"),
+                ("labels", ", ".join(l["title"] for l in t.get("labels") or []) or "-"),
+                ("created", f"{t['created'][:16].replace('T', ' ')} by {t['created_by']['username']}"),
+                ("url", f"{ctx.api.url}/tasks/{t['id']}")]
+        for k, v in rows:
+            print(f"  {k:<9} {v}")
+        if t.get("description"):
+            print("\n" + re.sub(r"<[^>]+>", "", t["description"]).strip())
+        for cm in comments:
+            print(f"\n  {c(cm['author']['username'], '36')} {cm['created'][:16].replace('T', ' ')}")
+            print("    " + re.sub(r"<[^>]+>", "", cm["comment"]).strip())
+    emit(args, t | {"comments": comments}, human)
+
+
+def cmd_add(args, ctx):
+    p = ctx.project(args.project)
+    body = {"title": args.title}
+    if args.desc: body["description"] = args.desc
+    if args.due: body["due_date"] = parse_date(args.due)
+    if args.priority is not None: body["priority"] = parse_priority(args.priority)
+    t = ctx.api.call("PUT", f"/projects/{p['id']}/tasks", body)
+    for u in args.assign or []:
+        ctx.api.call("PUT", f"/tasks/{t['id']}/assignees", {"user_id": ctx.user(u)["id"]})
+    for name in args.label or []:
+        add_label(ctx, t["id"], name)
+    if args.assign or args.label:
+        t = ctx.task(t["id"])
+    emit(args, t, lambda: print(f"created {c(t['id'], '36')} in {p['path']}: {t['title']}"))
+
+
+def cmd_edit(args, ctx):
+    changes = {"title": args.title, "description": args.desc,
+               "due_date": parse_date(args.due), "priority": parse_priority(args.priority)}
+    if all(v is None for v in changes.values()):
+        raise VkError("nothing to change -- give --title, --due, --priority or --desc")
+    t = ctx.update(args.id, **changes)
+    emit(args, t, lambda: print(f"updated {c(t['id'], '36')}: {t['title']}"))
+
+
+def cmd_done(args, ctx, done=True):
+    out = [ctx.update(i, done=done) for i in args.ids]
+    emit(args, out, lambda: [print(f"{'done' if done else 'reopened'} {c(t['id'], '36')}: {t['title']}") for t in out])
+
+
+def cmd_assign(args, ctx):
+    t, u = ctx.task(args.id), ctx.user(args.user)
+    if any(a["id"] == u["id"] for a in t.get("assignees") or []):
+        return print(f"{u['username']} is already assigned to {t['id']}")
+    ctx.api.call("PUT", f"/tasks/{t['id']}/assignees", {"user_id": u["id"]})
+    emit(args, {"task": t["id"], "assigned": u["username"]}, lambda: print(f"assigned {u['username']} to {c(t['id'], '36')}: {t['title']}"))
+
+
+def cmd_unassign(args, ctx):
+    t, u = ctx.task(args.id), ctx.user(args.user)
+    ctx.api.call("DELETE", f"/tasks/{t['id']}/assignees/{u['id']}")
+    emit(args, {"task": t["id"], "unassigned": u["username"]}, lambda: print(f"unassigned {u['username']} from {c(t['id'], '36')}"))
+
+
+def add_label(ctx, tid, name):
+    labels = ctx.api.all("/labels", {"s": name})
+    label = next((l for l in labels if l["title"].lower() == name.lower()), None) \
+        or ctx.api.call("PUT", "/labels", {"title": name})
+    ctx.api.call("PUT", f"/tasks/{tid}/labels", {"label_id": label["id"]})
+    return label
+
+
+def cmd_label(args, ctx):
+    t = ctx.task(args.id)
+    if any(l["title"].lower() == args.name.lower() for l in t.get("labels") or []):
+        return print(f'{t["id"]} already has label "{args.name}"')
+    label = add_label(ctx, t["id"], args.name)
+    emit(args, {"task": t["id"], "label": label["title"]}, lambda: print(f'labelled {c(t["id"], "36")} "{label["title"]}"'))
+
+
+def cmd_comment(args, ctx):
+    t = ctx.task(args.id)
+    cm = ctx.api.call("PUT", f"/tasks/{t['id']}/comments", {"comment": args.text})
+    emit(args, cm, lambda: print(f"commented on {c(t['id'], '36')}: {t['title']}"))
+
+
+def cmd_rm(args, ctx):
+    t = ctx.task(args.id)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise VkError("refusing to delete without -y when not interactive")
+        if input(f'delete task {t["id"]} "{t["title"]}"? [y/N] ').strip().lower() != "y":
+            return print("cancelled")
+    ctx.api.call("DELETE", f"/tasks/{t['id']}")
+    emit(args, {"deleted": t["id"]}, lambda: print(f"deleted {t['id']}: {t['title']}"))
+
+
+# ---------------------------------------------------------------- google calendar
+def _b64url(b):
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def _print_sync(r):
+    if not r:
+        return
+    errs = r.get("errors") or []
+    print(f"  synced: {r.get('created', 0)} added, {r.get('updated', 0)} updated, "
+          f"{r.get('deleted', 0)} removed, {r.get('unchanged', 0)} unchanged")
+    for e in errs:
+        print(c(f"  ! {e}", "31"))
+
+
+def cmd_google_connect(args, ctx):
+    api = ctx.api
+    conf = api.auto("GET", "/google/config", auth=False)
+    if not conf.get("enabled"):
+        raise VkError("Google Calendar sync isn't set up on this server yet -- ask the admin (README: Google Calendar)")
+    verifier = secrets.token_urlsafe(64)
+    state = secrets.token_urlsafe(16)
+    got = {}
+
+    if args.paste:
+        # No local browser callback (e.g. vk runs over SSH): Google redirects to a
+        # page that won't load; the person copies its address back here.
+        redirect = "http://127.0.0.1:8765/"
+    else:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if "code" not in q and "error" not in q:
+                    self.send_response(404); self.end_headers(); return
+                got.update({k: v[0] for k, v in q.items()})
+                ok = "code" in q
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write((f"<h2>{'Signed in -- you can close this tab and go back to the terminal.' if ok else 'Google sign-in was cancelled.'}</h2>").encode())
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        redirect = f"http://127.0.0.1:{srv.server_address[1]}/"
+
+    url = conf["auth_url"] + "?" + urllib.parse.urlencode({
+        "client_id": conf["client_id"], "redirect_uri": redirect, "response_type": "code",
+        "scope": " ".join(conf["scopes"]), "state": state, "access_type": "offline", "prompt": "consent",
+        "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()), "code_challenge_method": "S256"})
+    print("Sign in with Google and allow the calendar access:\n")
+    print(f"  {url}\n")
+    if not args.paste and not args.no_browser:
+        webbrowser.open(url)
+
+    if args.paste:
+        pasted = input("After allowing, the browser shows an error page. Paste its full address here:\n> ").strip()
+        got = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(pasted).query).items()}
+    else:
+        print("Waiting for Google (5 minutes)... ", end="", flush=True)
+        srv.timeout = 5
+        deadline = dt.datetime.now() + dt.timedelta(minutes=5)
+        while not got and dt.datetime.now() < deadline:
+            srv.handle_request()
+        srv.server_close()
+        print()
+    if got.get("error"):
+        raise VkError(f"Google sign-in failed: {got['error']}")
+    if not got.get("code"):
+        raise VkError("no answer from Google (timed out) -- try again, or use `vk google connect --paste`")
+    if got.get("state") != state:
+        raise VkError("sign-in answer didn't match this request (state mismatch) -- try again")
+
+    r = api.auto("POST", "/google/connect", {"code": got["code"], "code_verifier": verifier, "redirect_uri": redirect})
+    def human():
+        print(c(f"✓ connected {r.get('username')} -> Google account {r.get('google_email') or '?'}", "32"))
+        print(f"  calendar \"{r.get('calendar')}\" in your Google Calendar: your open tasks with a due date that are assigned to you")
+        _print_sync(r.get("sync"))
+        print("  It keeps itself in sync (after every change, and every few minutes). `vk google status` to check.")
+    emit(args, r, human)
+
+
+def cmd_google_status(args, ctx):
+    r = ctx.api.auto("GET", "/google/status")
+    def human():
+        if not r.get("connected"):
+            return print("Google Calendar: not connected -- `vk google connect`")
+        mark = c("✓", "32") if r["status"] == "ok" and not r.get("last_error") else c("✗", "31")
+        print(f"{mark} Google Calendar: {r['username']} -> {r.get('google_email') or '?'}  (calendar \"{r['calendar']}\", status {r['status']})")
+        print(f"  last sync {str(r.get('last_sync_at') or 'never')[:19].replace('T', ' ')}")
+        _print_sync(r.get("last_result"))
+        if r.get("last_error") and not (r.get("last_result") or {}).get("errors"):
+            print(c(f"  ! {r['last_error']}", "31"))
+    emit(args, r, human)
+    return 0 if (not r.get("connected") or r["status"] == "ok") else 1
+
+
+def cmd_google_sync(args, ctx):
+    r = ctx.api.auto("POST", "/google/sync")
+    emit(args, r, lambda: _print_sync(r))
+    return 1 if r.get("errors") else 0
+
+
+def cmd_google_disconnect(args, ctx):
+    r = ctx.api.auto("POST", "/google/disconnect", {"delete_calendar": args.delete_calendar})
+    emit(args, r, lambda: print("disconnected from Google Calendar" +
+                                (" and deleted the Vikunja calendar" if r.get("calendar_deleted") else
+                                 " (the Vikunja calendar stays in Google; delete it there, or use --delete-calendar)")))
+
+
+# ---------------------------------------------------------------- argument parsing
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="machine-readable output")
+    ap = argparse.ArgumentParser(prog="vk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 parents=[common])
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
+
+    def add(name, fn, help, **kw):
+        p = sub.add_parser(name, help=help, parents=[common], **kw)
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("login", cmd_login, "save server URL + your key")
+    p.add_argument("--url"); p.add_argument("--token", help="your key (default: prompt, hidden)")
+    p.add_argument("--automations-url", help="only if not the same server on port 19302")
+    add("check", cmd_check, "check server, key and access")
+    add("whoami", cmd_whoami, "show who your key belongs to")
+    add("projects", cmd_projects, "list your projects")
+    p = add("project", None, "project commands (add)")
+    psub = p.add_subparsers(dest="pcmd", metavar="SUBCOMMAND", required=True)
+    pa = psub.add_parser("add", help="create a project", parents=[common])
+    pa.add_argument("name"); pa.add_argument("--parent", help="parent project (id, name or path)")
+    pa.set_defaults(fn=cmd_project_add)
+
+    p = add("tasks", cmd_tasks, "list tasks (open ones by default)")
+    p.add_argument("-p", "--project", help="only this project (and its sub-projects)")
+    p.add_argument("--mine", action="store_true", help="only tasks assigned to me")
+    p.add_argument("--overdue", action="store_true", help="only open tasks past their due date")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--done", action="store_true", help="only done tasks")
+    g.add_argument("--all", action="store_true", help="open and done")
+    p.add_argument("-s", "--search", help="text search")
+
+    add("show", cmd_show, "show one task").add_argument("id")
+    p = add("add", cmd_add, "create a task")
+    p.add_argument("title"); p.add_argument("-p", "--project", required=True)
+    p.add_argument("--due"); p.add_argument("--priority"); p.add_argument("--desc")
+    p.add_argument("--assign", action="append", metavar="USER"); p.add_argument("--label", action="append", metavar="NAME")
+    p = add("edit", cmd_edit, "change a task")
+    p.add_argument("id"); p.add_argument("--title"); p.add_argument("--due", help="date or none")
+    p.add_argument("--priority"); p.add_argument("--desc")
+    add("done", cmd_done, "mark tasks done").add_argument("ids", nargs="+", metavar="ID")
+    add("undone", lambda a, x: cmd_done(a, x, done=False), "reopen tasks").add_argument("ids", nargs="+", metavar="ID")
+    p = add("assign", cmd_assign, "assign a person"); p.add_argument("id"); p.add_argument("user")
+    p = add("unassign", cmd_unassign, "remove an assignee"); p.add_argument("id"); p.add_argument("user")
+    p = add("label", cmd_label, "add a label"); p.add_argument("id"); p.add_argument("name")
+    p = add("comment", cmd_comment, "add a comment"); p.add_argument("id"); p.add_argument("text")
+    p = add("rm", cmd_rm, "delete a task"); p.add_argument("id"); p.add_argument("-y", "--yes", action="store_true")
+
+    p = add("google", None, "Google Calendar sync (connect, status, sync, disconnect)")
+    gsub = p.add_subparsers(dest="gcmd", metavar="SUBCOMMAND", required=True)
+    g = gsub.add_parser("connect", help="sign in with Google; your tasks go to a 'Vikunja' calendar", parents=[common])
+    g.add_argument("--paste", action="store_true", help="no browser on this machine: paste the redirect address instead")
+    g.add_argument("--no-browser", action="store_true", help="print the link instead of opening a browser")
+    g.set_defaults(fn=cmd_google_connect)
+    gsub.add_parser("status", help="connection + last sync", parents=[common]).set_defaults(fn=cmd_google_status)
+    gsub.add_parser("sync", help="sync now", parents=[common]).set_defaults(fn=cmd_google_sync)
+    g = gsub.add_parser("disconnect", help="stop syncing and remove Google access", parents=[common])
+    g.add_argument("--delete-calendar", action="store_true", help="also delete the Vikunja calendar in Google")
+    g.set_defaults(fn=cmd_google_disconnect)
+
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        ap.print_help()
+        return 2
+    try:
+        if args.fn is cmd_login:
+            return args.fn(args) or 0
+        cfg = load_config()
+        return args.fn(args, Ctx(Api(cfg["url"], cfg["token"], automations_url(cfg)))) or 0
+    except VkError as e:
+        print(f"vk: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

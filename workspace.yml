@@ -1,0 +1,43 @@
+# workspace.yml -- who is on this Vikunja instance and how work is organised.
+# Secrets live in .env; this file has none, so it is safe to commit.
+#
+# Apply changes:  ./scripts/apply-workspace.sh     (also runs on every `compose up`)
+#
+# Vikunja has no built-in "organisation", so each org here becomes:
+#   * a top-level project named after the org  -- the org's workspace
+#   * a team with the same name, shared on that project
+#   * the listed projects as children of it. Children inherit the org's
+#     sharing, so members also see projects added later in the UI.
+#
+# Roles (per org):
+#   admin  team admin + Admin on the org's projects (can share, delete, add members)
+#   write  create and edit tasks and projects                       (default)
+#   read   view only
+#
+# Setup only ADDS and UPDATES what is listed here. Removing a person or project
+# from this file does not delete anything -- do removals in the Vikunja UI.
+#
+# Every NEW user gets a generated password and a Claude Code token, printed once
+# in `podman-compose logs vikunja-assist` and saved to data/assist/users/<name>.txt.
+# The admin account from .env (VIKUNJA_ADMIN_USER) is created automatically
+# and is a member of every org; don't list it under users.
+
+users: {}
+# Emails are kept in sync on every apply -- change them here, not in the UI.
+#  alice: { email: alice@example.com, name: Alice Smith }
+#  bob:   { email: bob@example.com }
+
+orgs: []
+#  - name: Acme Corp
+#    projects: [Website, Mobile App, Operations]
+#    members:
+#      alice: admin
+#      bob: write
+#
+#  - name: Beta Labs
+#    projects:
+#      - Research
+#      - name: Lab Ops            # nested projects: give a name + projects
+#        projects: [Equipment, Safety]
+#    members:
+#      bob: read                  # one person can be in several orgs

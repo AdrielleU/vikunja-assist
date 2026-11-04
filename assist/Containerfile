@@ -1,0 +1,27 @@
+# vikunja-assist: our add-on for Vikunja, one image with two jobs
+#   1. setup    (setup.mjs)  admin, bot, tokens, workspace.yml orgs/people
+#   2. service  (server.js)  webhook rules, Google Calendar sync, the API `vk` uses
+# start.mjs runs 1 on every container start (safe to repeat), then 2.
+#
+# Pinned on purpose -- bump these together with the vikunja image tag in
+# docker-compose.yml, release, then bump this image's tag there too.
+# Released as ghcr.io/adrielleu/vikunja-assist by .github/workflows/release.yml.
+#
+#   * Vikunja's CLI binary: the only way to create users when sign-up is off
+#     (the official image is FROM scratch, so there is nothing to run it in).
+#     Static binary, runs fine on Alpine. MUST match the running Vikunja.
+FROM docker.io/vikunja/vikunja:2.7.1 AS vikunja
+
+FROM docker.io/library/node:24.22.2-alpine
+LABEL org.opencontainers.image.source="https://github.com/AdrielleU/vikunja-assist" \
+      org.opencontainers.image.description="vikunja-assist: setup, webhook rules and Google Calendar sync for Vikunja 2.7.1"
+COPY --from=vikunja /app/vikunja/vikunja /usr/local/bin/vikunja
+WORKDIR /app
+RUN npm install --no-save --no-package-lock --no-audit --no-fund yaml@2.9.1 pg@8.16.3 \
+ && npm cache clean --force
+COPY *.mjs *.js ./
+# Custom rules: mount a folder with rules.js at /rules (see docker-compose.yml);
+# without it the built-in /app/rules.js is used.
+ENV DATA_DIR=/data TOKENS_FILE=/data/tokens.json RULES_FILE=/rules/rules.js PORT=8080
+EXPOSE 8080
+CMD ["node", "start.mjs"]
