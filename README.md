@@ -232,6 +232,36 @@ No browser on that machine (SSH)? `vk google connect --paste`: open the link
 anywhere, then paste the address the browser lands on. Admin overview:
 `scripts/assist.sh google`.
 
+## Email
+
+Vikunja sends its own notifications once SMTP is set: task reminders,
+assignments, comments and @mentions, being added to a team or project, a daily
+overdue digest, and **"Forgot password"** on the login page (people then reset
+their own). Each person chooses what they get under **Settings → General**,
+in their own timezone. Emails go to the addresses in `workspace.yml`.
+
+Google Workspace, in `.env`:
+
+```
+MAILER_ENABLED=true
+MAILER_USERNAME=projects@yourdomain.com     # the sending mailbox
+MAILER_PASSWORD=xxxx xxxx xxxx xxxx         # app password for that mailbox
+MAILER_FROM=projects@yourdomain.com         # that mailbox or one of its aliases
+```
+
+App password: sign in as that mailbox → Google Account → Security → 2-Step
+Verification (must be on) → **App passwords**. If your Workspace admin has
+turned app passwords off, use the admin console's SMTP relay instead
+(`MAILER_HOST=smtp-relay.gmail.com`). Then
+`podman-compose down `podman rm -f vikunja && podman-compose up -d`, and send yourself a test:`podman rm -f vikunja && podman-compose up -d`, and send yourself a test: podman-compose up -d`, and send yourself a test:
+
+```bash
+podman exec vikunja /app/vikunja/vikunja testmail you@yourdomain.com
+```
+
+Links in the emails use `VIKUNJA_PUBLIC_URL`, so they work wherever that
+address does (on the LAN for a private IP).
+
 ## Configuration — `.env`
 
 | Key | Purpose |
@@ -338,8 +368,6 @@ org) are not visible to the admin, so automations don't run there.
 
 - **Why PostgreSQL, not SQLite:** under SQLite, simultaneous writes failed with
   `database is locked` → HTTP 500, and Vikunja has no busy-timeout setting.
-- **Email** is off, so reminders are in-app only. Add `VIKUNJA_MAILER_*` to
-  `x-vikunja-env` in the compose file to enable.
 - Vikunja rate-limits logins; many logins in a minute return HTTP 429 briefly.
 - **Pinned versions.** Upgrading Vikunja: bump `vikunja/vikunja` in
   `docker-compose.yml` *and* in `assist/Containerfile` (its CLI must match),

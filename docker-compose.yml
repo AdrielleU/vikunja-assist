@@ -52,6 +52,17 @@ x-vikunja-env: &vikunja-env
   # vikunja-assist is on the shared network_container, so this must be on.
   # Acceptable for a single-tenant, self-hosted stack.
   VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS: "true"
+  # Email notifications (reminders, assignments, comments, overdue digest,
+  # "forgot password"). Off until MAILER_ENABLED=true in .env. Defaults are
+  # Google Workspace SMTP: port 587 with STARTTLS, app password as the password.
+  VIKUNJA_MAILER_ENABLED: ${MAILER_ENABLED:-false}
+  VIKUNJA_MAILER_HOST: ${MAILER_HOST:-smtp.gmail.com}
+  VIKUNJA_MAILER_PORT: ${MAILER_PORT:-587}
+  VIKUNJA_MAILER_AUTHTYPE: ${MAILER_AUTHTYPE:-plain}
+  VIKUNJA_MAILER_USERNAME: ${MAILER_USERNAME:-}
+  VIKUNJA_MAILER_PASSWORD: ${MAILER_PASSWORD:-}
+  VIKUNJA_MAILER_FROMEMAIL: ${MAILER_FROM:-}
+  VIKUNJA_MAILER_FORCESSL: ${MAILER_FORCESSL:-false}
 
 services:
   vikunja:
