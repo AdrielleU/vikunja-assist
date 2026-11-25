@@ -165,7 +165,9 @@ vk tasks --mine --overdue                  # also: -p PROJECT, --done, --all, -s
 vk add "Send March invoices" -p AcmeCorp --due friday --priority high --assign bob
 vk show 42 | vk edit 42 --due +3d | vk done 42 43 | vk comment 42 "on it"
 vk assign 42 alice | vk label 42 billing | vk rm 42
-vk project add Invoices --parent AcmeCorp
+vk project add Invoices --parent AcmeCorp | vk project edit Invoices --title Billing | vk project rm Billing
+vk board -p AcmeCorp                       # kanban: each status (column) with its tasks
+vk move 42 Doing | vk add "Ship it" -p AcmeCorp --status done
 vk tasks -p AcmeCorp --json        # for scripts; exit 0 ok, 1 error, 2 usage
 vk --help                                   # everything, with examples
 ```
@@ -174,6 +176,88 @@ The key is saved to `~/.config/vk/config.json` (mode 600). `VK_URL` /
 `VK_TOKEN` override it, so the same tool works in scripts and CI.
 More keys (e.g. read-only, expiring): web UI → Settings → API Tokens.
 Each new person's handout already contains their `vk login` line.
+
+## Objectives, statuses and inbound webhooks
+
+### Objectives → requirements
+
+An org is a company, so its goals belong at the top. An **objective** is a task with
+the `objective` label in the org's project. A **requirement** is a task in any team
+project, linked under the objective as a subtask. That works with every Vikunja view
+(the UI shows the link on both tasks), and an AI with your key can draft the
+breakdown for people to review:
+
+```bash
+vk objective add "Grow revenue 20% in Q1" -p AcmeCorp --due 2027-03-31
+vk req add 50 "Launch annual pricing" -p AcmeCorp/Website --assign alice --due +3w
+vk req add 50 "Interview 10 churned customers" -p AcmeCorp/Operations
+vk objectives -p AcmeCorp       # each objective, its requirements, n/m done
+vk show 50                      # ...and the subtasks / "part of" lines
+```
+
+### Statuses
+
+A status is a column on the project's kanban board (To-Do / Doing / Done by default;
+add or rename columns in the UI). Moving a task to the board's done column marks it
+done. People's keys can't read or move columns, so `vk board`, `vk move`,
+`vk add --status` and hooks go through vikunja-assist. It checks with **your** key
+that you have write access to the project, then the bot makes the move. Names match
+loosely: `Doing`, `doing`, `in-progress` = "In Progress", or a column id.
+
+### Inbound webhooks
+
+Like n8n's Webhook node: a hook is a secret URL tied to a project and a default
+status. Anything that POSTs to it makes a task there. Make hooks on the page at
+**`http://<server>:19302/hooks`** (sign in with your own key) or with `vk hook`:
+
+```bash
+vk hook add "Website form" -p AcmeCorp/Website --status To-Do
+#   url  http://server:19302/in/wh_...
+curl -X POST http://server:19302/in/wh_... -d '{"title": "New lead: Bob", "priority": "high", "due": "2027-01-10"}'
+curl -X POST http://server:19302/in/wh_.../done -d '{"title": "Paid invoice 1043"}'   # /<status> = another column
+vk hook log "Website form"      # recent calls: created/updated, status, task, errors
+vk hook edit "Website form" --off | --rotate (new URL) | --status Doing | --title '{{subject}}'
+vk hook rm "Website form"
+```
+
+- **Body:** JSON, form data, or plain text. `priority` (0-5 or low…now) and `due` are
+  applied if present.
+- **Templates** shape the task: `{{field.sub}}`, alternatives `{{title||message}}`,
+  filters `|basename |json |firstline |upper |lower |trim`. Default title:
+  `{{title||subject||message||text||name||event}}`. Empty description template = the
+  whole payload as JSON.
+- **Key template** (optional): when a call's key matches an earlier one, no new task
+  is made. The call becomes a comment on the earlier task, and a `/<status>` in the URL
+  moves it.
+- **Who:** anyone with write access to a project can add a hook to it. Hooks are
+  listed for everyone who can see the project. Only the hook's owner or a project
+  admin can change or delete it. Tasks are created by the bot, so rules don't run
+  on them. Personal projects (Inbox) aren't shared with the bot, so hooks only work
+  on org projects.
+- **Does it need to be public?** No. Callers only need to reach port 19302: people's
+  machines on the LAN or VPN (Claude Code, scripts) are fine. Only a cloud service
+  (GitHub, Stripe, a form host) needs a public address: put a TLS reverse proxy or
+  tunnel in front of `/in/` only, and set `ASSIST_PUBLIC_URL` so the URLs shown
+  match. The token in the URL is the only secret: treat it like a password, and
+  `--rotate` it if it leaks.
+
+**Claude Code notifications.** The `claude-code` preset makes one task per Claude
+session ("Claude Code: <folder>") and adds each notification as a comment:
+
+```bash
+vk hook add "Claude Code" -p AcmeCorp/Operations --preset claude-code --status Doing
+vk hook claude "Claude Code" --notify to-do --stop done   # prints the block below
+```
+
+```json
+{ "hooks": {
+    "Notification": [{ "hooks": [{ "type": "command", "command": "curl -s -m 5 -X POST -H 'Content-Type: application/json' --data-binary @- 'http://server:19302/in/wh_.../to-do' >/dev/null || true" }] }],
+    "Stop":         [{ "hooks": [{ "type": "command", "command": "curl -s -m 5 -X POST -H 'Content-Type: application/json' --data-binary @- 'http://server:19302/in/wh_.../done' >/dev/null || true" }] }] } }
+```
+
+Merge it into `~/.claude/settings.json` (every project) or a repo's
+`.claude/settings.json`. When Claude needs you, the session's task moves to To-Do;
+when it finishes, the task moves to Done.
 
 ## Google Calendar
 
@@ -357,8 +441,9 @@ scripts/assist.sh google     # who connected Google Calendar, last sync
 
 `/log`, `/rules`, `/sync` and `/google/accounts` on port 19302 need the admin
 key (`Authorization: Bearer <WEBHOOK_SECRET>`); `assist.sh` sends it.
-`/health` and the per-person `/google/*` endpoints (authenticated with the
-person's own Vikunja key) are open.
+`/health` and the per-person `/google/*` and `/api/*` endpoints (authenticated
+with the person's own Vikunja key) are open. `/in/<token>` needs only the token.
+`/hooks` is the hooks page.
 
 Vikunja keeps no webhook delivery log and **never retries** — the log above is
 the audit trail. Projects people create in their personal space (outside an

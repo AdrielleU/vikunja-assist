@@ -14,12 +14,12 @@ FROM docker.io/vikunja/vikunja:2.7.1 AS vikunja
 
 FROM docker.io/library/node:24.22.2-alpine
 LABEL org.opencontainers.image.source="https://github.com/AdrielleU/vikunja-assist" \
-      org.opencontainers.image.description="vikunja-assist: setup, webhook rules and Google Calendar sync for Vikunja 2.7.1"
+      org.opencontainers.image.description="vikunja-assist: setup, webhook rules, inbound webhooks and Google Calendar sync for Vikunja 2.7.1"
 COPY --from=vikunja /app/vikunja/vikunja /usr/local/bin/vikunja
 WORKDIR /app
 RUN npm install --no-save --no-package-lock --no-audit --no-fund yaml@2.9.1 pg@8.16.3 \
  && npm cache clean --force
-COPY *.mjs *.js ./
+COPY *.mjs *.js *.html ./
 # Custom rules: mount a folder with rules.js at /rules (see docker-compose.yml);
 # without it the built-in /app/rules.js is used.
 ENV DATA_DIR=/data TOKENS_FILE=/data/tokens.json RULES_FILE=/rules/rules.js PORT=8080

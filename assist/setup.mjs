@@ -335,14 +335,20 @@ async function main() {
     bot = await call('POST', '/api/v2/user/bots', { username: BOT_USERNAME, name: 'Automation Bot' }, adminJwt);
     log(`created bot user ${BOT_USERNAME}`);
   }
-  if (!(await valid(tokens.automation_bot))) {
+  // bot_v 2 adds what inbound hooks and statuses need: create tasks, read a
+  // project's kanban view and buckets, move tasks between buckets, link subtasks.
+  if (tokens.bot_v !== 2 || !(await valid(tokens.automation_bot))) {
     tokens.automation_bot = await freshToken(adminJwt, 'v1', 'automation rules', {
       owner_id: bot.id,
       permissions: {
-        tasks: ['read_one', 'update'], tasks_comments: ['create'], tasks_labels: ['create', 'read_all'],
+        tasks: ['create', 'read_one', 'update'], tasks_comments: ['create'], tasks_labels: ['create', 'read_all'],
         tasks_assignees: ['create'], labels: ['create', 'read_all'], other: ['user', 'users'],
+        projects: ['read_one', 'views_buckets', 'views_buckets_tasks_update'], projects_views: ['read_all'],
+        projects_views_tasks: ['read_all'],
+        tasks_relations: ['create'],
       },
     });
+    tokens.bot_v = 2;
     save();
     log('created automation bot token');
   }

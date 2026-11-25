@@ -147,13 +147,14 @@ services:
     # Published from ./assist by .github/workflows/release.yml (push a v* tag).
     # Bundles Vikunja's 2.7.1 CLI -- keep in step with the vikunja image above.
     # Developing ./assist? Build it under this same name:
-    #   podman build -t ghcr.io/adrielleu/vikunja-assist:1.0.0 assist
-    image: ghcr.io/adrielleu/vikunja-assist:1.0.0
+    #   podman build -t ghcr.io/adrielleu/vikunja-assist:1.1.0 assist
+    image: ghcr.io/adrielleu/vikunja-assist:1.1.0
     container_name: vikunja-assist
     restart: unless-stopped
     user: "0:0"   # see vikunja: keeps ./data owned by you under rootless podman
-    # Host port: `vk google ...` and the admin checks (scripts/assist.sh).
-    # Vikunja delivers webhooks to it over network_container.
+    # Host port: inbound webhooks (/in/...), the hooks page (/hooks), `vk`
+    # (board, move, hook, google) and the admin checks (scripts/assist.sh).
+    # Vikunja delivers its own webhooks to it over network_container.
     ports:
       - "${ASSIST_PORT:-19302}:8080"
     networks:
@@ -173,6 +174,8 @@ services:
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET in .env}
       ASSIST_DB_HOST: vikunja-assist-db
       ASSIST_DB_PASSWORD: ${ASSIST_DB_PASSWORD:?set ASSIST_DB_PASSWORD in .env}
+      # Base of inbound hook URLs; empty = the address the caller used.
+      ASSIST_PUBLIC_URL: ${ASSIST_PUBLIC_URL:-}
       # Google Calendar sync -- off unless both are set. See README.
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}

@@ -22,6 +22,7 @@ from their own machines. See README.md.
   `podman build -t ghcr.io/adrielleu/vikunja-assist:<ver> assist && podman rm -f vikunja-assist && podman-compose up -d`. `podman restart vikunja-assist` works (no exited deps now).
 - `cli/vk`: per-person CLI (Python stdlib, one file) on the person's own key; config ~/.config/vk/config.json or VK_URL/VK_TOKEN.
   User keys = MCP "typed" preset + other.user + tasks_labels (see mcpToken in setup.mjs).
+  board/move/hook/req/link call vikunja-assist (`Api.auto`, port 19302).
 - Backups: `scripts/backup-app.sh [backup|list|verify|restore|prune] [--dir --keep -q -s -y]` (db.dump + assist.dump;
   stdout = archive path; see header). Old archives' automations.dump restore into vikunja-assist-db.
 - Reset a password: `./scripts/reset-password.sh <user>` (`assist/reset-password.mjs`, Vikunja CLI; prints once, saves nothing).
@@ -34,6 +35,12 @@ from their own machines. See README.md.
 - Google Calendar sync: `assist/google.js` (one way Vikunja -> Google; open + due + assigned-to-me tasks; matched by
   private extended property `vikunja_task`; compares real fields, Vikunja wins). Endpoints `/google/*` auth = person's
   Vikunja key; client `vk google ...`. GOOGLE_*_URL/BASE env vars exist only for tests against a fake Google.
+- Inbound webhooks + statuses: `assist/inbound.js` (+ page `assist/hooks.html` at :19302/hooks). `POST /in/<token>[/<status>]`
+  makes/updates a task in a kanban bucket; tables inbound_hooks/items/log (migration 2). `/api/*` = person's key, checked
+  with Vikunja's `X-Max-Permission` header (0 read, 1 write, 2 admin), then the BOT acts (people's keys can't read buckets
+  or create relations). Bot token v2 (tokens.bot_v) has tasks.create, views/buckets/bucket-move, relations. Objectives =
+  tasks labelled `objective`; requirements = subtask relations (`vk objective|objectives|req|link`). Status = bucket of the
+  project's first kanban view; GET /tasks/{id} does NOT report its bucket.
 - Check: `scripts/assist.sh status|rules|log|errors|sync|webhooks|google`.
 - Vikunja quirks: priority is a number (0 unset … 5 do now); "no due date" is `0001-01-01T00:00:00Z`;
   `POST /tasks/{id}` replaces the whole task (`api.updateTask` merges); share/member endpoints take the

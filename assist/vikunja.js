@@ -33,9 +33,17 @@ export function createClient(baseUrl, token) {
     return out;
   }
 
+  /** Your permission on a project or task: 0 read, 1 write, 2 admin (Vikunja's X-Max-Permission). */
+  async function permission(path) {
+    const res = await fetch(root + path, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) throw Object.assign(new Error(`GET ${path} -> ${res.status}`), { status: res.status });
+    return Number(res.headers.get('x-max-permission') ?? 0);
+  }
+
   const api = {
     call,
     all,
+    permission,
     me: () => call('GET', '/user'),
     getTask: (id) => call('GET', `/tasks/${id}`),
     /** Vikunja's update replaces the whole task, so merge onto the current state. */

@@ -30,6 +30,41 @@ const MIGRATIONS = [
      last_result       jsonb,
      connected_at      timestamptz not null default now()
    )`,
+  // 2: inbound webhooks (inbound.js): outside systems POST to /in/<token> and a
+  // task lands in a project's kanban column. Tokens are looked up by hash and
+  // kept sealed so their owner can see the URL again.
+  `create table inbound_hooks (
+     id          serial primary key,
+     name        text not null,
+     token_hash  text not null unique,
+     token_enc   text not null,
+     owner_id    integer not null,
+     owner_name  text not null,
+     project_id  integer not null,
+     bucket_id   integer,                 -- default status (kanban column); null = project default
+     title_tpl   text not null default '',
+     desc_tpl    text not null default '',
+     key_tpl     text not null default '', -- same key again = update that task, not a new one
+     enabled     boolean not null default true,
+     created_at  timestamptz not null default now()
+   );
+   create table inbound_items (
+     hook_id  integer not null references inbound_hooks on delete cascade,
+     ext_key  text not null,
+     task_id  integer not null,
+     primary key (hook_id, ext_key)
+   );
+   create table inbound_log (
+     id       bigserial primary key,
+     hook_id  integer not null references inbound_hooks on delete cascade,
+     at       timestamptz not null default now(),
+     ok       boolean not null,
+     action   text,
+     status   text,
+     task_id  integer,
+     error    text
+   );
+   create index inbound_log_hook on inbound_log (hook_id, id desc)`,
 ];
 
 export const enabled = () => !!ASSIST_DB_PASSWORD;

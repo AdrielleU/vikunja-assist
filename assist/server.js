@@ -17,6 +17,14 @@
 //   POST /google/sync        sync my calendar now
 //   POST /google/disconnect  {delete_calendar?: bool}
 //   GET  /google/accounts    admin: everyone's connection status
+//
+// Inbound webhooks + kanban statuses (inbound.js; `vk hook ...`, `vk move`, or the page at /hooks):
+//   POST /in/<token>[/<status>]        public, the token is the secret: make/update a task
+//   GET  /hooks                        the hooks page (sign in with your Vikunja key)
+//   GET|POST /api/hooks, PATCH|DELETE /api/hooks/<id>, GET /api/hooks/<id>/log
+//   GET  /api/projects/<id>/board      statuses (kanban buckets) with their tasks
+//   POST /api/tasks/<id>/move {status} POST /api/tasks/<id>/link {parent}
+//   /api/* authenticate with the person's own Vikunja key.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,6 +32,7 @@ import path from 'node:path';
 import { createClient, PRIORITY } from './vikunja.js';
 import * as google from './google.js';
 import * as store from './db.js';
+import * as inbound from './inbound.js';
 
 const { VIKUNJA_URL = 'http://vikunja:3456', WEBHOOK_SECRET, DATA_DIR = './data', PORT = '8080', TOKENS_FILE = '/data/tokens.json' } = process.env;
 
@@ -52,6 +61,7 @@ function loadTokens() {
   if (botToken === VIKUNJA_TOKEN && syncToken === SYNC_TOKEN) return;
   VIKUNJA_TOKEN = botToken; SYNC_TOKEN = syncToken; bot = null;
   api = botToken ? createClient(VIKUNJA_URL, botToken) : null;
+  inbound.init({ getBot: () => api });
   admin = syncToken ? createClient(VIKUNJA_URL, syncToken) : null;
   if (botToken) { console.log('[automations] tokens loaded'); whoAmI(); syncProjects(); }
 }
@@ -239,6 +249,54 @@ function isAdmin(req) {
   return given.length === want.length && crypto.timingSafeEqual(given, want);
 }
 
+// Inbound bodies: JSON, form data, or anything else as {text}.
+function readBody(req, limit = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(Object.assign(new Error('body too large (256 KB max)'), { status: 413 })); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const type = String(req.headers['content-type'] || '');
+      if (!raw.trim()) return resolve({});
+      if (type.includes('application/x-www-form-urlencoded')) return resolve(Object.fromEntries(new URLSearchParams(raw)));
+      try { resolve(JSON.parse(raw)); } catch {
+        if (type.includes('json')) return reject(Object.assign(new Error('invalid JSON'), { status: 400 }));
+        resolve({ text: raw });
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+const HOOKS_PAGE = new URL('./hooks.html', import.meta.url);
+async function apiRoute(req, res, url) {
+  if (!store.enabled()) return json(res, 503, { error: 'inbound hooks need our database: set ASSIST_DB_PASSWORD in .env' });
+  const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent); // ['in', token, status?] | ['api', ...]
+  if (parts[0] === 'in') {
+    if (req.method !== 'POST' && req.method !== 'PUT') return json(res, 405, { error: 'POST to this URL' });
+    const body = await readBody(req);
+    const r = await inbound.deliver(parts[1] || '', parts.slice(2).join('/') || null, body, Object.fromEntries(url.searchParams));
+    return json(res, r.action === 'created' ? 201 : 200, r);
+  }
+  const { user, key } = await google.authenticate(req);
+  const [, a, id, b] = parts;
+  const route = `${req.method} ${a}${id ? '/:id' : ''}${b ? `/${b}` : ''}`;
+  switch (route) {
+    case 'GET whoami': return json(res, 200, user);
+    case 'GET hooks': return json(res, 200, await inbound.listHooks(req, user, key));
+    case 'POST hooks': return json(res, 201, await inbound.createHook(req, user, key, await readJson(req)));
+    case 'PATCH hooks/:id': return json(res, 200, await inbound.updateHook(req, user, key, id, await readJson(req)));
+    case 'DELETE hooks/:id': return json(res, 200, await inbound.deleteHook(user, key, id));
+    case 'GET hooks/:id/log': return json(res, 200, await inbound.hookLog(user, key, id, Number(url.searchParams.get('n')) || 50));
+    case 'GET presets': return json(res, 200, inbound.PRESETS);
+    case 'GET projects': return json(res, 200, await inbound.projectsFor(key));
+    case 'GET projects/:id/board': return json(res, 200, await inbound.boardFor(key, Number(id)));
+    case 'POST tasks/:id/move': return json(res, 200, await inbound.moveFor(key, id, (await readJson(req)).status));
+    case 'POST tasks/:id/link': return json(res, 200, await inbound.linkFor(key, id, (await readJson(req)).parent));
+  }
+  return json(res, 404, { error: 'not found' });
+}
+
 async function googleRoute(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
   if (route === 'GET /google/config') return json(res, 200, google.publicConfig());
@@ -272,6 +330,16 @@ async function googleRoute(req, res, url) {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true, bot: bot?.username ?? null, rules: rules.length, last_sync: lastSync, db: store.isReady(), google: google.enabled() });
+  if (req.method === 'GET' && (url.pathname === '/hooks' || url.pathname === '/hooks/')) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+    return fs.createReadStream(HOOKS_PAGE).pipe(res);
+  }
+  if (url.pathname.startsWith('/in/') || url.pathname.startsWith('/api/')) {
+    return apiRoute(req, res, url).catch((e) => {
+      if (!e.status || e.status >= 500) console.error(`[inbound] ${req.method} ${url.pathname.replace(/\/in\/[^/]+/, '/in/***')}: ${e.message}`);
+      json(res, e.status && e.status >= 400 && e.status < 600 ? e.status : 500, { error: e.message });
+    });
+  }
   if (url.pathname.startsWith('/google/')) {
     return googleRoute(req, res, url).catch((e) => {
       if (!e.status || e.status >= 500) console.error(`[google] ${req.method} ${url.pathname}: ${e.message}`);

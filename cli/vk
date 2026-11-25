@@ -26,6 +26,27 @@ COMMANDS
   vk label  ID NAME             (creates the label if it doesn't exist)
   vk comment ID "TEXT"
   vk rm     ID [-y]
+  vk project edit PROJECT [--title T] [--desc D] [--parent P|none] [--archive|--unarchive]
+  vk project rm   PROJECT [-y]
+
+  STATUSES (kanban columns)
+  vk board  -p PROJECT          columns and their tasks
+  vk move   ID... STATUS        e.g. vk move 42 Doing;  vk move 42 43 done
+  vk add    ... --status STATUS create straight into a column
+
+  OBJECTIVES -> REQUIREMENTS (an org's goals, broken down into team work)
+  vk objective add "TITLE" -p ORG [--desc T] [--due DATE]
+  vk objectives [-p ORG] [--all]           progress: requirements done / total
+  vk req add OBJECTIVE_ID "TITLE" [-p TEAM_PROJECT] [--assign USER] [--due D] [--status S]
+  vk link ID --parent ID                   any task under any other
+
+  INBOUND WEBHOOKS (URLs that make tasks; also the page at http://SERVER:19302/hooks)
+  vk hook list | show HOOK | log HOOK | rm HOOK [-y]
+  vk hook add NAME -p PROJECT [--status S] [--preset generic|claude-code]
+              [--title TPL] [--desc TPL] [--key TPL]
+  vk hook edit HOOK [--name N] [-p P] [--status S] [--title/--desc/--key TPL] [--on|--off] [--rotate]
+  vk hook test HOOK [--status S] [--data JSON]
+  vk hook claude HOOK [--notify STATUS] [--stop STATUS]    Claude Code settings.json block
 
   vk google connect [--paste]   put your tasks in your Google Calendar (opens Google sign-in)
   vk google status | sync       connection + last sync; sync now
@@ -50,6 +71,9 @@ EXAMPLES
   vk add "Fix: login page 500" -p BetaLabs/Website --assign alice
   vk done 42 43
   vk tasks -p AcmeCorp --json | jq '.[].title'
+  vk objective add "Grow revenue 20% in Q1" -p AcmeCorp
+  vk req add 50 "Launch annual pricing" -p AcmeCorp/Website --assign alice
+  vk hook add "Claude Code" -p AcmeCorp/Ops --preset claude-code --status Doing
   vk google connect                    # then: tasks assigned to you, with a due date, show up in a
                                        # "Vikunja" calendar in your Google account and stay in sync
 """
@@ -125,7 +149,7 @@ class Api:
         self.automations = automations
 
     def auto(self, method, path, body=None, auth=True):
-        """Call the vikunja-assist service (Google Calendar sync) as you."""
+        """Call the vikunja-assist service (statuses, hooks, Google Calendar sync) as you."""
         req = urllib.request.Request(
             f"{self.automations}{path}", method=method,
             data=json.dumps(body).encode() if body is not None else None,
@@ -448,11 +472,17 @@ def cmd_tasks(args, ctx):
 def cmd_show(args, ctx):
     t = ctx.task(args.id)
     comments = ctx.api.call("GET", f"/tasks/{t['id']}/comments") or []
+    column = None
+    try:   # kanban column, from vikunja-assist (skipped quietly if it can't be reached)
+        column = next((b["title"] for b in board_of(ctx, t["project_id"])["buckets"]
+                       if any(x["id"] == t["id"] for x in b["tasks"])), None)
+    except VkError:
+        pass
     def human():
         pmap = {p["id"]: p["path"] for p in ctx.projects()}
         print(c(f"#{t['id']}  {t['title']}", "1"))
         rows = [("project", pmap.get(t["project_id"], t["project_id"])),
-                ("status", "done" if t.get("done") else "open"),
+                ("status", ("done" if t.get("done") else "open") + (f" · {column}" if column else "")),
                 ("priority", PRIO_NAME.get(t.get("priority") or 0, "")),
                 ("due", due_text(t) or "-"),
                 ("assigned", ", ".join(a["username"] for a in t.get("assignees") or []) or "-"),
@@ -461,12 +491,16 @@ def cmd_show(args, ctx):
                 ("url", f"{ctx.api.url}/tasks/{t['id']}")]
         for k, v in rows:
             print(f"  {k:<9} {v}")
+        for kind, name in (("parenttask", "part of"), ("subtask", "subtasks")):
+            for r in related(t, kind):
+                print(f"  {name:<9} {c('✓', '32') if r.get('done') else '·'} {c(r['id'], '36')} {r['title']}")
+                name = ""
         if t.get("description"):
             print("\n" + re.sub(r"<[^>]+>", "", t["description"]).strip())
         for cm in comments:
             print(f"\n  {c(cm['author']['username'], '36')} {cm['created'][:16].replace('T', ' ')}")
             print("    " + re.sub(r"<[^>]+>", "", cm["comment"]).strip())
-    emit(args, t | {"comments": comments}, human)
+    emit(args, t | {"comments": comments, "column": column}, human)
 
 
 def cmd_add(args, ctx):
@@ -480,9 +514,12 @@ def cmd_add(args, ctx):
         ctx.api.call("PUT", f"/tasks/{t['id']}/assignees", {"user_id": ctx.user(u)["id"]})
     for name in args.label or []:
         add_label(ctx, t["id"], name)
-    if args.assign or args.label:
+    if args.status:
+        moved = ctx.api.auto("POST", f"/api/tasks/{t['id']}/move", {"status": args.status})
+    if args.assign or args.label or args.status:
         t = ctx.task(t["id"])
-    emit(args, t, lambda: print(f"created {c(t['id'], '36')} in {p['path']}: {t['title']}"))
+    emit(args, t, lambda: print(f"created {c(t['id'], '36')} in {p['path']}"
+                                f"{' -> ' + moved['status'] if args.status else ''}: {t['title']}"))
 
 
 def cmd_edit(args, ctx):
@@ -544,6 +581,268 @@ def cmd_rm(args, ctx):
             return print("cancelled")
     ctx.api.call("DELETE", f"/tasks/{t['id']}")
     emit(args, {"deleted": t["id"]}, lambda: print(f"deleted {t['id']}: {t['title']}"))
+
+
+def cmd_project_edit(args, ctx):
+    p = ctx.project(args.project)
+    body = dict(p)
+    for k in ("path",):
+        body.pop(k, None)
+    if args.title: body["title"] = args.title
+    if args.desc is not None: body["description"] = args.desc
+    if args.parent is not None:
+        body["parent_project_id"] = 0 if args.parent.lower() in ("none", "-", "0") else ctx.project(args.parent)["id"]
+    if args.archive is not None: body["is_archived"] = args.archive
+    if body == {k: v for k, v in p.items() if k != "path"}:
+        raise VkError("nothing to change -- give --title, --desc, --parent, --archive or --unarchive")
+    out = ctx.api.call("POST", f"/projects/{p['id']}", body)
+    emit(args, out, lambda: print(f"updated project {c(out['id'], '36')} {out['title']}"))
+
+
+def cmd_project_rm(args, ctx):
+    p = ctx.project(args.project)
+    kids = [q for q in ctx.projects() if q["id"] in ctx.descendants(p["id"]) - {p["id"]}]
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise VkError("refusing to delete without -y when not interactive")
+        what = f'project {p["id"]} "{p["path"]}" with ALL its tasks' + (f' and {len(kids)} sub-project(s)' if kids else '')
+        if input(f"delete {what}? This cannot be undone. [y/N] ").strip().lower() != "y":
+            return print("cancelled")
+    ctx.api.call("DELETE", f"/projects/{p['id']}")
+    emit(args, {"deleted": p["id"], "path": p["path"]}, lambda: print(f"deleted project {p['id']}: {p['path']}"))
+
+
+# ---------------------------------------------------------------- statuses (kanban columns), via vikunja-assist
+def board_of(ctx, project_id):
+    return ctx.api.auto("GET", f"/api/projects/{project_id}/board")
+
+
+def cmd_board(args, ctx):
+    p = ctx.project(args.project)
+    b = board_of(ctx, p["id"])
+    def human():
+        print(c(p["path"], "1"))
+        for bk in b["buckets"]:
+            tag = " (default)" if bk["default"] else " (done)" if bk["done"] else ""
+            print(f"\n  {c(bk['title'], '1')}{c(tag, '2')}  {len(bk['tasks'])}")
+            for t in bk["tasks"]:
+                print(f"    {c(str(t['id']).rjust(4), '36')}  {t['title']}")
+    emit(args, b, human)
+
+
+def cmd_move(args, ctx):
+    out = [ctx.api.auto("POST", f"/api/tasks/{str(i).lstrip('#')}/move", {"status": args.status}) for i in args.ids]
+    emit(args, out, lambda: [print(f"moved {c(r['task_id'], '36')} to {r['status']}{' (done)' if r['done'] else ''}") for r in out])
+
+
+# ---------------------------------------------------------------- objectives -> requirements
+OBJECTIVE_LABEL = "objective"
+
+
+def related(t, kind):
+    return (t.get("related_tasks") or {}).get(kind) or []
+
+
+def cmd_objective_add(args, ctx):
+    p = ctx.project(args.project)
+    body = {"title": args.title}
+    if args.desc: body["description"] = args.desc
+    if args.due: body["due_date"] = parse_date(args.due)
+    t = ctx.api.call("PUT", f"/projects/{p['id']}/tasks", body)
+    add_label(ctx, t["id"], OBJECTIVE_LABEL)
+    emit(args, t, lambda: print(f"objective {c(t['id'], '36')} in {p['path']}: {t['title']}"))
+
+
+def cmd_objectives(args, ctx):
+    labels = ctx.api.all("/labels", {"s": OBJECTIVE_LABEL})
+    label = next((l for l in labels if l["title"].lower() == OBJECTIVE_LABEL), None)
+    objs = []
+    if label:
+        filters = [f"labels in {label['id']}"]
+        if not args.all:
+            filters.append("done = false")
+        if args.project:
+            ids = ctx.descendants(ctx.project(args.project)["id"])
+            filters.append(f"project in {', '.join(map(str, sorted(ids)))}")
+        objs = [ctx.task(t["id"]) for t in ctx.api.all("/tasks", {"filter": " && ".join(filters)})]
+    pmap = {p["id"]: p["path"] for p in ctx.projects()}
+    def human():
+        if not objs:
+            return print('no objectives -- `vk objective add "TITLE" -p ORG`')
+        for o in objs:
+            reqs = related(o, "subtask")
+            done = sum(1 for r in reqs if r.get("done"))
+            print(f"{c(str(o['id']).rjust(4), '36')}  {c(o['title'], '1')}  {c(pmap.get(o['project_id'], ''), '2')}  "
+                  f"{done}/{len(reqs)} done{'  ✓' if o.get('done') else ''}")
+            for r in reqs:
+                print(f"        {c('✓', '32') if r.get('done') else '·'} {c(str(r['id']).rjust(4), '36')}  "
+                      f"{r['title']}  {c(pmap.get(r.get('project_id'), ''), '2')}")
+    emit(args, [o | {"requirements": related(o, "subtask")} for o in objs], human)
+
+
+def cmd_req_add(args, ctx):
+    obj = ctx.task(args.objective)
+    p = ctx.project(args.project) if args.project else {"id": obj["project_id"], "path": next(
+        (q["path"] for q in ctx.projects() if q["id"] == obj["project_id"]), obj["project_id"])}
+    body = {"title": args.title}
+    if args.desc: body["description"] = args.desc
+    if args.due: body["due_date"] = parse_date(args.due)
+    if args.priority is not None: body["priority"] = parse_priority(args.priority)
+    t = ctx.api.call("PUT", f"/projects/{p['id']}/tasks", body)
+    ctx.api.auto("POST", f"/api/tasks/{t['id']}/link", {"parent": obj["id"]})
+    for u in args.assign or []:
+        ctx.api.call("PUT", f"/tasks/{t['id']}/assignees", {"user_id": ctx.user(u)["id"]})
+    if args.status:
+        ctx.api.auto("POST", f"/api/tasks/{t['id']}/move", {"status": args.status})
+    emit(args, t | {"objective": obj["id"]},
+         lambda: print(f"requirement {c(t['id'], '36')} in {p['path']} for objective {obj['id']}: {t['title']}"))
+
+
+def cmd_link(args, ctx):
+    r = ctx.api.auto("POST", f"/api/tasks/{str(args.id).lstrip('#')}/link", {"parent": str(args.parent).lstrip("#")})
+    emit(args, r, lambda: print(f"{r['task']} is now a subtask of {r['parent']}"))
+
+
+# ---------------------------------------------------------------- inbound webhooks
+def hook_by_ref(ctx, ref):
+    hooks = ctx.api.auto("GET", "/api/hooks")
+    hits = [h for h in hooks if str(h["id"]) == str(ref)] or [h for h in hooks if h["name"].lower() == str(ref).lower()]
+    if len(hits) != 1:
+        raise VkError(f'no hook "{ref}" -- see `vk hook list`' if not hits else f'several hooks named "{ref}" -- use the id')
+    return hits[0]
+
+
+def status_name(ctx, project_id, bucket_id, cache={}):
+    if project_id not in cache:
+        try:
+            cache[project_id] = {b["id"]: b["title"] for b in board_of(ctx, project_id)["buckets"]}
+        except VkError:
+            cache[project_id] = {}
+    return cache[project_id].get(bucket_id, "?")
+
+
+def print_hook(ctx, h, full=True):
+    pmap = {p["id"]: p["path"] for p in ctx.projects()}
+    print(c(f"{h['id']}  {h['name']}", "1") + ("" if h["enabled"] else c("  (off)", "31")))
+    print(f"  into     {pmap.get(h['project_id'], h['project_id'])} -> {status_name(ctx, h['project_id'], h['bucket_id'])}")
+    print(f"  url      {h['url'] or '(unreadable -- `vk hook edit ' + str(h['id']) + ' --rotate`)'}")
+    if full:
+        print(f"  title    {h['title_tpl'] or '-'}")
+        print(f"  desc     {h['desc_tpl'].replace(chr(10), chr(92) + 'n') or '(whole payload as JSON)'}")
+        print(f"  key      {h['key_tpl'] or '- (every call makes a new task)'}")
+        print(f"  owner    {h['owner']}{'' if h['can_edit'] else ' (you can view, not change)'}")
+    last = f", last {h['last_at'][:16].replace('T', ' ')} {'ok' if h['last_ok'] else 'FAILED'}" if h.get("last_at") else ""
+    print(f"  calls    {h['deliveries']}{last}")
+
+
+def cmd_hook_list(args, ctx):
+    hooks = ctx.api.auto("GET", "/api/hooks")
+    def human():
+        if not hooks:
+            return print('no hooks -- `vk hook add NAME -p PROJECT [--status S] [--preset claude-code]`')
+        for i, h in enumerate(hooks):
+            if i: print()
+            print_hook(ctx, h, full=False)
+    emit(args, hooks, human)
+
+
+def cmd_hook_show(args, ctx):
+    h = hook_by_ref(ctx, args.hook)
+    emit(args, h, lambda: print_hook(ctx, h))
+
+
+def hook_body(args):
+    body = {}
+    for k in ("title", "desc", "key"):
+        v = getattr(args, k)
+        if v is not None:
+            body[f"{k}_tpl"] = v
+    if args.preset: body["preset"] = args.preset
+    if args.status is not None: body["status"] = args.status
+    return body
+
+
+def cmd_hook_add(args, ctx):
+    body = hook_body(args) | {"name": args.name, "project_id": ctx.project(args.project)["id"]}
+    h = ctx.api.auto("POST", "/api/hooks", body)
+    def human():
+        print_hook(ctx, h)
+        print(f"\n  POST anything to the url; add /<status> to pick a column, e.g. {h['url']}/done")
+        if args.preset == "claude-code":
+            print(f"  Claude Code: `vk hook claude {h['id']}` prints the settings.json block")
+    emit(args, h, human)
+
+
+def cmd_hook_edit(args, ctx):
+    h = hook_by_ref(ctx, args.hook)
+    body = hook_body(args)
+    if args.name: body["name"] = args.name
+    if args.project: body["project_id"] = ctx.project(args.project)["id"]
+    if args.on: body["enabled"] = True
+    if args.off: body["enabled"] = False
+    if args.rotate: body["rotate"] = True
+    if not body:
+        raise VkError("nothing to change -- see `vk hook edit -h`")
+    out = ctx.api.auto("PATCH", f"/api/hooks/{h['id']}", body)
+    emit(args, out, lambda: print_hook(ctx, out))
+
+
+def cmd_hook_rm(args, ctx):
+    h = hook_by_ref(ctx, args.hook)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise VkError("refusing to delete without -y when not interactive")
+        if input(f'delete hook {h["id"]} "{h["name"]}"? Its URL stops working (tasks it made stay). [y/N] ').strip().lower() != "y":
+            return print("cancelled")
+    r = ctx.api.auto("DELETE", f"/api/hooks/{h['id']}")
+    emit(args, r, lambda: print(f"deleted hook {h['id']}: {h['name']}"))
+
+
+def cmd_hook_log(args, ctx):
+    h = hook_by_ref(ctx, args.hook)
+    rows = ctx.api.auto("GET", f"/api/hooks/{h['id']}/log?n={args.n}")
+    def human():
+        if not rows:
+            return print("no calls yet")
+        table([[r["at"][:19].replace("T", " "), c("ok", "32") if r["ok"] else c("FAIL", "31"), r["action"] or "",
+                r["status"] or "", r["task_id"] or "", r["error"] or ""] for r in rows],
+              ["WHEN (UTC)", "", "ACTION", "STATUS", "TASK", "ERROR"])
+    emit(args, rows, human)
+
+
+def cmd_hook_test(args, ctx):
+    h = hook_by_ref(ctx, args.hook)
+    if not h.get("url"):
+        raise VkError("this hook's url is unreadable -- `vk hook edit ID --rotate`")
+    payload = args.data if args.data is not None else json.dumps({"title": "Test from vk", "message": "hello from `vk hook test`"})
+    url = h["url"] + (f"/{urllib.parse.quote(args.status)}" if args.status else "")
+    req = urllib.request.Request(url, method="POST", data=payload.encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            out = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise VkError(f"HTTP {e.code}: {json.loads(e.read() or b'{}').get('error', '')}")
+    emit(args, out, lambda: print(f"{out['action']} task {c(out['task_id'], '36')}" + (f" in {out['status']}" if out.get("status") else "")))
+
+
+def cmd_hook_claude(args, ctx):
+    h = hook_by_ref(ctx, args.hook)
+    def cmd(status):
+        return (f"curl -s -m 5 -X POST -H 'Content-Type: application/json' --data-binary @- "
+                f"'{h['url']}{'/' + status if status else ''}' >/dev/null || true")
+    block = {"hooks": {
+        "Notification": [{"hooks": [{"type": "command", "command": cmd(args.notify)}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": cmd(args.stop)}]}],
+    }}
+    def human():
+        print("# Merge into ~/.claude/settings.json (all your projects) or <repo>/.claude/settings.json:")
+        print(json.dumps(block, indent=2))
+        print(f"# Notification (needs permission / waiting for you) -> '{args.notify or 'hook default'}'; "
+              f"Stop (finished a turn) -> '{args.stop or 'hook default'}'.")
+        if not h["key_tpl"]:
+            print("# Tip: this hook has no key template, so each event makes a new task. "
+                  "`vk hook edit " + str(h["id"]) + " --preset claude-code` gives one task per session.")
+    emit(args, block, human)
 
 
 # ---------------------------------------------------------------- google calendar
@@ -676,11 +975,20 @@ def main(argv=None):
     add("check", cmd_check, "check server, key and access")
     add("whoami", cmd_whoami, "show who your key belongs to")
     add("projects", cmd_projects, "list your projects")
-    p = add("project", None, "project commands (add)")
+    p = add("project", None, "project commands (add, edit, rm)")
     psub = p.add_subparsers(dest="pcmd", metavar="SUBCOMMAND", required=True)
     pa = psub.add_parser("add", help="create a project", parents=[common])
     pa.add_argument("name"); pa.add_argument("--parent", help="parent project (id, name or path)")
     pa.set_defaults(fn=cmd_project_add)
+    pa = psub.add_parser("edit", help="rename, describe, move or archive a project", parents=[common])
+    pa.add_argument("project"); pa.add_argument("--title"); pa.add_argument("--desc")
+    pa.add_argument("--parent", help="new parent project, or none for top level")
+    g = pa.add_mutually_exclusive_group()
+    g.add_argument("--archive", action="store_true", default=None); g.add_argument("--unarchive", dest="archive", action="store_false")
+    pa.set_defaults(fn=cmd_project_edit)
+    pa = psub.add_parser("rm", help="delete a project with all its tasks and sub-projects", parents=[common])
+    pa.add_argument("project"); pa.add_argument("-y", "--yes", action="store_true")
+    pa.set_defaults(fn=cmd_project_rm)
 
     p = add("tasks", cmd_tasks, "list tasks (open ones by default)")
     p.add_argument("-p", "--project", help="only this project (and its sub-projects)")
@@ -696,6 +1004,7 @@ def main(argv=None):
     p.add_argument("title"); p.add_argument("-p", "--project", required=True)
     p.add_argument("--due"); p.add_argument("--priority"); p.add_argument("--desc")
     p.add_argument("--assign", action="append", metavar="USER"); p.add_argument("--label", action="append", metavar="NAME")
+    p.add_argument("--status", help="kanban column (default: the board's default)")
     p = add("edit", cmd_edit, "change a task")
     p.add_argument("id"); p.add_argument("--title"); p.add_argument("--due", help="date or none")
     p.add_argument("--priority"); p.add_argument("--desc")
@@ -706,6 +1015,55 @@ def main(argv=None):
     p = add("label", cmd_label, "add a label"); p.add_argument("id"); p.add_argument("name")
     p = add("comment", cmd_comment, "add a comment"); p.add_argument("id"); p.add_argument("text")
     p = add("rm", cmd_rm, "delete a task"); p.add_argument("id"); p.add_argument("-y", "--yes", action="store_true")
+
+    p = add("board", cmd_board, "a project's kanban: statuses and their tasks")
+    p.add_argument("-p", "--project", required=True)
+    p = add("move", cmd_move, "move tasks to a status (kanban column)")
+    p.add_argument("ids", nargs="+", metavar="ID"); p.add_argument("status", help='column name ("Doing", "in-progress", done)')
+
+    p = add("objective", None, "company objectives (add)")
+    osub = p.add_subparsers(dest="ocmd", metavar="SUBCOMMAND", required=True)
+    o = osub.add_parser("add", help="add an objective to an org", parents=[common])
+    o.add_argument("title"); o.add_argument("-p", "--project", required=True, help="the org (or any project)")
+    o.add_argument("--desc"); o.add_argument("--due"); o.set_defaults(fn=cmd_objective_add)
+    p = add("objectives", cmd_objectives, "objectives with their requirements and progress")
+    p.add_argument("-p", "--project", help="only this org/project"); p.add_argument("--all", action="store_true", help="include done ones")
+    p = add("req", None, "requirements under an objective (add)")
+    rsub = p.add_subparsers(dest="rcmd", metavar="SUBCOMMAND", required=True)
+    r = rsub.add_parser("add", help="add a requirement (a subtask of the objective, in any team project)", parents=[common])
+    r.add_argument("objective", metavar="OBJECTIVE_ID"); r.add_argument("title")
+    r.add_argument("-p", "--project", help="team project (default: the objective's)")
+    r.add_argument("--desc"); r.add_argument("--due"); r.add_argument("--priority"); r.add_argument("--status")
+    r.add_argument("--assign", action="append", metavar="USER"); r.set_defaults(fn=cmd_req_add)
+    p = add("link", cmd_link, "make a task a subtask of another")
+    p.add_argument("id"); p.add_argument("--parent", required=True, metavar="ID")
+
+    p = add("hook", None, "inbound webhooks: URLs that make tasks (list, show, add, edit, rm, log, test, claude)")
+    hsub = p.add_subparsers(dest="hcmd", metavar="SUBCOMMAND", required=True)
+    def hook_tpl_args(h):
+        h.add_argument("--status", help="default kanban column")
+        h.add_argument("--preset", choices=["generic", "claude-code"], help="fill the templates")
+        h.add_argument("--title", metavar="TPL", help='title template, e.g. "{{title||message}}"')
+        h.add_argument("--desc", metavar="TPL", help='description template ("" = whole payload as JSON)')
+        h.add_argument("--key", metavar="TPL", help='same key again = update that task, e.g. "{{session_id}}"')
+    hsub.add_parser("list", help="your hooks and your orgs' hooks", parents=[common]).set_defaults(fn=cmd_hook_list)
+    h = hsub.add_parser("show", help="one hook", parents=[common]); h.add_argument("hook"); h.set_defaults(fn=cmd_hook_show)
+    h = hsub.add_parser("add", help="make a hook", parents=[common])
+    h.add_argument("name"); h.add_argument("-p", "--project", required=True); hook_tpl_args(h); h.set_defaults(fn=cmd_hook_add)
+    h = hsub.add_parser("edit", help="change a hook", parents=[common])
+    h.add_argument("hook"); h.add_argument("--name"); h.add_argument("-p", "--project"); hook_tpl_args(h)
+    g = h.add_mutually_exclusive_group(); g.add_argument("--on", action="store_true"); g.add_argument("--off", action="store_true")
+    h.add_argument("--rotate", action="store_true", help="new URL; the old one stops working"); h.set_defaults(fn=cmd_hook_edit)
+    h = hsub.add_parser("rm", help="delete a hook", parents=[common])
+    h.add_argument("hook"); h.add_argument("-y", "--yes", action="store_true"); h.set_defaults(fn=cmd_hook_rm)
+    h = hsub.add_parser("log", help="recent calls", parents=[common])
+    h.add_argument("hook"); h.add_argument("-n", type=int, default=20); h.set_defaults(fn=cmd_hook_log)
+    h = hsub.add_parser("test", help="send a test call", parents=[common])
+    h.add_argument("hook"); h.add_argument("--status"); h.add_argument("--data", help="JSON body"); h.set_defaults(fn=cmd_hook_test)
+    h = hsub.add_parser("claude", help="print the Claude Code settings.json block for a hook", parents=[common])
+    h.add_argument("hook"); h.add_argument("--notify", default="", metavar="STATUS", help="column for Notification events (default: hook's)")
+    h.add_argument("--stop", default="done", metavar="STATUS", help="column when Claude finishes (default: done)")
+    h.set_defaults(fn=cmd_hook_claude)
 
     p = add("google", None, "Google Calendar sync (connect, status, sync, disconnect)")
     gsub = p.add_subparsers(dest="gcmd", metavar="SUBCOMMAND", required=True)

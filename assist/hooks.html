@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inbound webhooks · vikunja-assist</title>
+<style>
+  :root { --bg:#f7f7f8; --card:#fff; --ink:#1d1d20; --mute:#6b6b74; --line:#e3e3e8; --acc:#2f6fdb; --ok:#1f8a4c; --bad:#c43b3b; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151518; --card:#1e1e22; --ink:#ececf0; --mute:#9a9aa5; --line:#33333a; --acc:#6c9cf0; --ok:#4cc47f; --bad:#ef6b6b; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; align-items:center; gap:12px; padding:14px 24px; border-bottom:1px solid var(--line); background:var(--card); }
+  header h1 { font-size:16px; margin:0; flex:1; }
+  main { max-width:1100px; margin:0 auto; padding:20px 24px 60px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  h2 { font-size:14px; margin:0 0 12px; }
+  label { display:block; font-weight:600; font-size:12px; color:var(--mute); margin:10px 0 4px; }
+  input, select, textarea { width:100%; font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); }
+  textarea { font-family: ui-monospace, monospace; font-size:12.5px; min-height:64px; }
+  button { font:inherit; padding:6px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button.danger { color:var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:0 16px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; color:var(--mute); font-weight:600; }
+  code, .mono { font-family: ui-monospace, monospace; font-size:12.5px; }
+  .url { word-break:break-all; }
+  .mute { color:var(--mute); }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  .actions { display:flex; gap:6px; flex-wrap:wrap; margin-top:12px; }
+  .hint { font-size:12px; color:var(--mute); margin-top:4px; }
+  pre { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px; overflow:auto; font-size:12px; margin:8px 0 0; }
+  #msg { position:fixed; right:16px; bottom:16px; max-width:420px; padding:10px 14px; border-radius:6px; background:var(--ink); color:var(--bg); display:none; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Inbound webhooks</h1>
+  <span id="who" class="mute"></span>
+  <button id="signout" class="hidden">Sign out</button>
+</header>
+<main>
+  <section id="login" class="card hidden">
+    <h2>Sign in with your Vikunja key</h2>
+    <p class="mute">Use your own key (tk_…): from your account handout, or the web UI under Settings → API Tokens. It stays in this browser tab only.</p>
+    <input id="key" type="password" placeholder="tk_…" autocomplete="off">
+    <div class="actions"><button class="primary" id="signin">Sign in</button></div>
+  </section>
+
+  <section id="app" class="hidden">
+    <div class="card">
+      <h2>Your hooks <span class="mute">(yours, plus hooks on projects you can see)</span></h2>
+      <table>
+        <thead><tr><th>Name</th><th>Project → status</th><th>URL</th><th>Deliveries</th><th></th></tr></thead>
+        <tbody id="hooks"></tbody>
+      </table>
+      <p id="nohooks" class="mute hidden">No hooks yet. Make one below.</p>
+    </div>
+
+    <div class="card" id="editor">
+      <h2 id="formtitle">New hook</h2>
+      <div class="row">
+        <div><label>Name</label><input id="f-name" placeholder="Claude Code notifications"></div>
+        <div><label>Project</label><select id="f-project"></select></div>
+        <div><label>Default status (kanban column)</label><select id="f-status"></select>
+          <div class="hint">Override per call: POST …/&lt;status&gt;, e.g. /done</div></div>
+        <div><label>Preset</label><select id="f-preset"><option value="">custom</option></select></div>
+      </div>
+      <label>Title template</label><input id="f-title" class="mono">
+      <label>Description template <span class="mute">(empty = the whole payload as JSON)</span></label><textarea id="f-desc"></textarea>
+      <label>Key template <span class="mute">(optional: the same key again updates that task with a comment instead of making a new one)</span></label><input id="f-key" class="mono">
+      <div class="hint">Placeholders: <code>{{field.sub}}</code> · alternatives <code>{{title||message}}</code> · filters <code>|basename</code> <code>|json</code> <code>|firstline</code> <code>|upper</code> <code>|lower</code> <code>|trim</code>. The body may also carry <code>priority</code> (0-5, low…now) and <code>due</code> (date).</div>
+      <div class="actions">
+        <button class="primary" id="save">Create hook</button>
+        <button id="cancel" class="hidden">Cancel edit</button>
+      </div>
+    </div>
+
+    <div class="card hidden" id="detail">
+      <h2 id="d-title"></h2>
+      <label>URL (the secret — anyone with it can add tasks)</label>
+      <div class="mono url" id="d-url"></div>
+      <div class="actions"><button id="d-copy">Copy URL</button><button id="d-rotate">New URL</button></div>
+      <label>Try it</label>
+      <textarea id="d-payload">{"title": "Test from the hooks page", "message": "hello"}</textarea>
+      <div class="row"><div><label>Status for this test (optional)</label><select id="d-status"></select></div></div>
+      <div class="actions"><button class="primary" id="d-send">Send test</button></div>
+      <pre id="d-result" class="hidden"></pre>
+      <label>curl</label><pre id="d-curl"></pre>
+      <label>Claude Code — paste into ~/.claude/settings.json (or the project's .claude/settings.json)</label>
+      <pre id="d-claude"></pre>
+      <label>Recent deliveries</label>
+      <table><thead><tr><th>When</th><th></th><th>Action</th><th>Status</th><th>Task</th><th>Error</th></tr></thead><tbody id="d-log"></tbody></table>
+    </div>
+  </section>
+</main>
+<div id="msg"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+let key = sessionStorage.getItem('vk_key') || '';
+let projects = [], hooks = [], presets = {}, editing = null, shown = null;
+const boards = new Map();
+
+function toast(text, bad) {
+  const m = $('msg'); m.textContent = text; m.style.background = bad ? 'var(--bad)' : ''; m.style.display = 'block';
+  clearTimeout(toast.t); toast.t = setTimeout(() => { m.style.display = 'none'; }, bad ? 7000 : 3000);
+}
+async function api(method, path, body) {
+  const r = await fetch('/api' + path, { method, headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data.error || 'HTTP ' + r.status), { status: r.status });
+  return data;
+}
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const projectPath = (id) => projects.find((p) => p.id === id)?.path ?? `project ${id}`;
+async function getBoard(pid) {
+  if (!boards.has(pid)) boards.set(pid, api('GET', `/projects/${pid}/board`).catch((e) => { boards.delete(pid); throw e; }));
+  return boards.get(pid);
+}
+const statusName = async (h) => { try { return (await getBoard(h.project_id)).buckets.find((b) => b.id === h.bucket_id)?.title ?? '?'; } catch { return '?'; } };
+
+async function start() {
+  if (!key) return showLogin();
+  try {
+    const me = await api('GET', '/whoami');
+    $('who').textContent = me.username; $('signout').classList.remove('hidden');
+    $('login').classList.add('hidden'); $('app').classList.remove('hidden');
+    [projects, presets] = await Promise.all([api('GET', '/projects'), api('GET', '/presets')]);
+    $('f-project').innerHTML = projects.map((p) => `<option value="${p.id}">${esc(p.path)}</option>`).join('');
+    $('f-preset').innerHTML = '<option value="">custom</option>' + Object.keys(presets).map((k) => `<option>${esc(k)}</option>`).join('');
+    resetForm();
+    await loadHooks();
+  } catch (e) {
+    if (e.status === 401) { sessionStorage.removeItem('vk_key'); key = ''; showLogin(); toast(e.message, true); }
+    else toast(e.message, true);
+  }
+}
+function showLogin() { $('login').classList.remove('hidden'); $('app').classList.add('hidden'); $('signout').classList.add('hidden'); $('who').textContent = ''; }
+
+async function loadHooks() {
+  hooks = await api('GET', '/hooks');
+  $('nohooks').classList.toggle('hidden', hooks.length > 0);
+  const rows = await Promise.all(hooks.map(async (h) => `
+    <tr>
+      <td><b>${esc(h.name)}</b>${h.enabled ? '' : ' <span class="bad">(off)</span>'}<div class="mute">${h.mine ? 'yours' : 'by ' + esc(h.owner)}</div></td>
+      <td>${esc(projectPath(h.project_id))} → ${esc(await statusName(h))}</td>
+      <td class="mono url mute">${h.url ? esc(h.url.replace(/(wh_.{6}).*/, '$1…')) : '(unreadable)'}</td>
+      <td>${h.deliveries}${h.last_at ? `<div class="${h.last_ok ? 'ok' : 'bad'}">${h.last_ok ? '✓' : '✗'} ${new Date(h.last_at).toLocaleString()}</div>` : ''}</td>
+      <td><div class="actions" style="margin:0">
+        <button data-act="open" data-id="${h.id}">Open</button>
+        ${h.can_edit ? `<button data-act="edit" data-id="${h.id}">Edit</button>
+        <button data-act="toggle" data-id="${h.id}">${h.enabled ? 'Turn off' : 'Turn on'}</button>
+        <button class="danger" data-act="del" data-id="${h.id}">Delete</button>` : ''}
+      </div></td>
+    </tr>`));
+  $('hooks').innerHTML = rows.join('');
+  if (shown) { const h = hooks.find((x) => x.id === shown); h ? openHook(h) : $('detail').classList.add('hidden'); }
+}
+
+async function fillStatuses(sel, pid, selected, withBlank) {
+  sel.innerHTML = '<option>loading…</option>';
+  try {
+    const b = await getBoard(pid);
+    sel.innerHTML = (withBlank ? '<option value="">(hook default)</option>' : '') + b.buckets.map((x) =>
+      `<option value="${x.id}" ${x.id === selected || (!selected && !withBlank && x.default) ? 'selected' : ''}>${esc(x.title)}${x.done ? ' (done)' : ''}</option>`).join('');
+  } catch (e) { sel.innerHTML = '<option value="">—</option>'; toast(e.message, true); }
+}
+
+function resetForm() {
+  editing = null;
+  $('formtitle').textContent = 'New hook'; $('save').textContent = 'Create hook'; $('cancel').classList.add('hidden');
+  $('f-name').value = ''; $('f-preset').value = 'generic'; applyPreset();
+  const top = projects.find((p) => p.top) || projects[0];
+  if (top) { $('f-project').value = top.id; fillStatuses($('f-status'), top.id); }
+}
+function applyPreset() {
+  const p = presets[$('f-preset').value]; if (!p) return;
+  $('f-title').value = p.title_tpl; $('f-desc').value = p.desc_tpl; $('f-key').value = p.key_tpl;
+}
+function editHook(h) {
+  editing = h;
+  $('formtitle').textContent = 'Edit hook: ' + h.name; $('save').textContent = 'Save changes'; $('cancel').classList.remove('hidden');
+  $('f-name').value = h.name; $('f-project').value = h.project_id; $('f-preset').value = '';
+  $('f-title').value = h.title_tpl; $('f-desc').value = h.desc_tpl; $('f-key').value = h.key_tpl;
+  fillStatuses($('f-status'), h.project_id, h.bucket_id);
+  $('editor').scrollIntoView({ behavior: 'smooth' });
+}
+async function save() {
+  const body = { name: $('f-name').value.trim(), project_id: Number($('f-project').value), status: $('f-status').value || null,
+    title_tpl: $('f-title').value, desc_tpl: $('f-desc').value, key_tpl: $('f-key').value };
+  if (!body.name) return toast('Give the hook a name', true);
+  $('save').disabled = true;
+  try {
+    const h = editing ? await api('PATCH', `/hooks/${editing.id}`, body) : await api('POST', '/hooks', body);
+    toast(editing ? 'Saved' : 'Hook created'); shown = h.id; resetForm(); await loadHooks();
+  } catch (e) { toast(e.message, true); } finally { $('save').disabled = false; }
+}
+
+function claudeSnippet(h, notifyStatus, stopStatus) {
+  const cmd = (st) => `curl -s -m 5 -X POST -H 'Content-Type: application/json' --data-binary @- '${h.url}${st ? '/' + st : ''}' >/dev/null || true`;
+  return JSON.stringify({ hooks: {
+    Notification: [{ hooks: [{ type: 'command', command: cmd(notifyStatus) }] }],
+    Stop: [{ hooks: [{ type: 'command', command: cmd(stopStatus) }] }],
+  } }, null, 2);
+}
+async function openHook(h) {
+  shown = h.id;
+  $('detail').classList.remove('hidden');
+  $('d-title').textContent = h.name;
+  $('d-url').textContent = h.url || '(token unreadable: WEBHOOK_SECRET changed — click New URL)';
+  $('d-curl').textContent = `curl -X POST '${h.url}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"title": "Something happened", "priority": "high"}'\n\n# into another status:\ncurl -X POST '${h.url}/done' -d '{"title": "Finished"}'`;
+  const b = await getBoard(h.project_id).catch(() => ({ buckets: [] }));
+  const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const first = b.buckets.find((x) => x.default) || b.buckets[0];
+  const done = b.buckets.find((x) => x.done);
+  $('d-claude').textContent = claudeSnippet(h, first ? slug(first.title) : '', done ? 'done' : '');
+  fillStatuses($('d-status'), h.project_id, null, true);
+  const log = await api('GET', `/hooks/${h.id}/log?n=20`).catch(() => []);
+  $('d-log').innerHTML = log.map((l) => `<tr><td>${new Date(l.at).toLocaleString()}</td><td class="${l.ok ? 'ok' : 'bad'}">${l.ok ? '✓' : '✗'}</td><td>${esc(l.action)}</td><td>${esc(l.status)}</td><td>${l.task_id ? '#' + l.task_id : ''}</td><td class="bad">${esc(l.error)}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="mute">nothing yet</td></tr>';
+}
+async function sendTest() {
+  const h = hooks.find((x) => x.id === shown); if (!h?.url) return;
+  const st = $('d-status').value;
+  const r = await fetch(h.url + (st ? '/' + st : ''), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: $('d-payload').value });
+  const data = await r.json().catch(() => ({}));
+  $('d-result').classList.remove('hidden'); $('d-result').textContent = `HTTP ${r.status}\n` + JSON.stringify(data, null, 2);
+  await loadHooks();
+}
+
+$('signin').onclick = () => { key = $('key').value.trim(); sessionStorage.setItem('vk_key', key); start(); };
+$('key').onkeydown = (e) => { if (e.key === 'Enter') $('signin').click(); };
+$('signout').onclick = () => { sessionStorage.removeItem('vk_key'); key = ''; showLogin(); };
+$('f-project').onchange = () => fillStatuses($('f-status'), Number($('f-project').value));
+$('f-preset').onchange = applyPreset;
+$('save').onclick = save;
+$('cancel').onclick = resetForm;
+$('d-send').onclick = () => sendTest().catch((e) => toast(e.message, true));
+$('d-copy').onclick = () => navigator.clipboard.writeText($('d-url').textContent).then(() => toast('Copied'), () => toast('Copy failed: select the URL by hand', true));
+$('d-rotate').onclick = async () => {
+  if (!confirm('Make a new URL? The old one stops working immediately.')) return;
+  try { await api('PATCH', `/hooks/${shown}`, { rotate: true }); toast('New URL made'); await loadHooks(); } catch (e) { toast(e.message, true); }
+};
+$('hooks').onclick = async (e) => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  const h = hooks.find((x) => x.id === Number(btn.dataset.id));
+  try {
+    if (btn.dataset.act === 'open') { await openHook(h); $('detail').scrollIntoView({ behavior: 'smooth' }); }
+    if (btn.dataset.act === 'edit') editHook(h);
+    if (btn.dataset.act === 'toggle') { await api('PATCH', `/hooks/${h.id}`, { enabled: !h.enabled }); await loadHooks(); }
+    if (btn.dataset.act === 'del' && confirm(`Delete hook "${h.name}"? Its URL stops working. Tasks it made stay.`)) {
+      await api('DELETE', `/hooks/${h.id}`); if (shown === h.id) { shown = null; $('detail').classList.add('hidden'); } toast('Deleted'); await loadHooks();
+    }
+  } catch (err) { toast(err.message, true); }
+};
+start();
+</script>
+</body>
+</html>
