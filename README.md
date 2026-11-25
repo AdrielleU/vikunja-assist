@@ -195,6 +195,11 @@ vk objectives -p AcmeCorp       # each objective, its requirements, n/m done
 vk show 50                      # ...and the subtasks / "part of" lines
 ```
 
+Subtasks nest to any depth (`vk req add` takes any task as parent); `vk objectives`
+and `vk tree ID` show the whole tree with done/total at every level.
+`scripts/seed-app.sh ORG "APP"` starts an app launch plan: sub-projects App, Security,
+CI-CD, Support and Incident Response, and one objective with ~47 nested tasks.
+
 ### Statuses
 
 A status is a column on the project's kanban board (To-Do / Doing / Done by default;
@@ -462,6 +467,15 @@ org) are not visible to the admin, so automations don't run there.
   Actions publishes `ghcr.io/adrielleu/vikunja-assist:X.Y.Z`; servers get it on
   `podman-compose pull && podman rm -f vikunja-assist && podman-compose up -d`.
   To test before releasing: `podman build -t ghcr.io/adrielleu/vikunja-assist:X.Y.Z assist`.
+- **Upgrading 1.0.0 → 1.1.0** (inbound webhooks, statuses, objectives). No `.env` changes
+  needed (`ASSIST_PUBLIC_URL` is optional) and Vikunja stays 2.7.1. Back up first
+  (`scripts/backup-app.sh`), then `podman-compose pull && podman rm -f vikunja-assist &&
+  podman-compose up -d`. On start: our database migrates to version 2 (three new tables,
+  existing data untouched; log `[db] migrated to version 2`), and setup re-issues the bot's
+  token with its new permissions (`created automation bot token`). If setup can't reach
+  Vikunja, rules keep running on the old token, but hooks and `vk move` fail with a 401
+  until setup's retry succeeds. Rolling back to 1.0.0 is safe: the new tables are
+  ignored and the new bot token has more permissions than it needs.
 - **Upgrading from the old layout** (`vikunja-setup` + `vikunja-automations`):
   add `ASSIST_DB_PASSWORD` to `.env` (rename `AUTOMATIONS_PORT` to `ASSIST_PORT`),
   then `podman-compose down`, `mkdir -p data/assist && mv data/setup/* data/automations/* data/assist/`,

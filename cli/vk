@@ -36,8 +36,10 @@ COMMANDS
 
   OBJECTIVES -> REQUIREMENTS (an org's goals, broken down into team work)
   vk objective add "TITLE" -p ORG [--desc T] [--due DATE]
-  vk objectives [-p ORG] [--all]           progress: requirements done / total
-  vk req add OBJECTIVE_ID "TITLE" [-p TEAM_PROJECT] [--assign USER] [--due D] [--status S]
+  vk objectives [-p ORG] [--all]           each objective as a tree, n/m done at every level
+  vk req add PARENT_ID "TITLE" [-p TEAM_PROJECT] [--assign USER] [--due D] [--status S]
+                                           PARENT = the objective or any task below it (any depth)
+  vk tree ID                               any task with all its subtasks
   vk link ID --parent ID                   any task under any other
 
   INBOUND WEBHOOKS (URLs that make tasks; also the page at http://SERVER:19302/hooks)
@@ -653,10 +655,45 @@ def cmd_objective_add(args, ctx):
     emit(args, t, lambda: print(f"objective {c(t['id'], '36')} in {p['path']}: {t['title']}"))
 
 
+def subtree(ctx, t, depth=0, seen=None, max_depth=8):
+    """t with "children": its subtasks, fetched recursively (they can nest any depth)."""
+    seen = seen if seen is not None else set()
+    seen.add(t["id"])
+    kids = []
+    if depth < max_depth:
+        for r in related(t, "subtask"):
+            if r["id"] not in seen:
+                kids.append(subtree(ctx, ctx.task(r["id"]), depth + 1, seen, max_depth))
+    return t | {"children": kids}
+
+
+def progress(node):
+    """(done, total) over every task below this one."""
+    done = total = 0
+    for k in node["children"]:
+        d, n = progress(k)
+        done += d + (1 if k.get("done") else 0)
+        total += n + 1
+    return done, total
+
+
+def print_tree(ctx, node, depth=0):
+    pmap = {p["id"]: p["path"] for p in ctx.projects()}
+    d, n = progress(node)
+    mark = c("✓", "32") if node.get("done") else "·"
+    who = ",".join(a["username"] for a in node.get("assignees") or [])
+    extra = "  ".join(x for x in (c(pmap.get(node["project_id"], ""), "2"), f"{d}/{n} done" if n else "",
+                                 c("@" + who, "35") if who else "", due_text(node)) if x)
+    title = c(node["title"], "1") if depth == 0 else node["title"]
+    print(f"{'    ' * depth}{mark} {c(str(node['id']).rjust(4), '36')}  {title}  {extra}")
+    for k in node["children"]:
+        print_tree(ctx, k, depth + 1)
+
+
 def cmd_objectives(args, ctx):
     labels = ctx.api.all("/labels", {"s": OBJECTIVE_LABEL})
     label = next((l for l in labels if l["title"].lower() == OBJECTIVE_LABEL), None)
-    objs = []
+    trees = []
     if label:
         filters = [f"labels in {label['id']}"]
         if not args.all:
@@ -664,20 +701,20 @@ def cmd_objectives(args, ctx):
         if args.project:
             ids = ctx.descendants(ctx.project(args.project)["id"])
             filters.append(f"project in {', '.join(map(str, sorted(ids)))}")
-        objs = [ctx.task(t["id"]) for t in ctx.api.all("/tasks", {"filter": " && ".join(filters)})]
-    pmap = {p["id"]: p["path"] for p in ctx.projects()}
+        trees = [subtree(ctx, ctx.task(t["id"]), max_depth=args.depth)
+                 for t in ctx.api.all("/tasks", {"filter": " && ".join(filters)})]
     def human():
-        if not objs:
+        if not trees:
             return print('no objectives -- `vk objective add "TITLE" -p ORG`')
-        for o in objs:
-            reqs = related(o, "subtask")
-            done = sum(1 for r in reqs if r.get("done"))
-            print(f"{c(str(o['id']).rjust(4), '36')}  {c(o['title'], '1')}  {c(pmap.get(o['project_id'], ''), '2')}  "
-                  f"{done}/{len(reqs)} done{'  ✓' if o.get('done') else ''}")
-            for r in reqs:
-                print(f"        {c('✓', '32') if r.get('done') else '·'} {c(str(r['id']).rjust(4), '36')}  "
-                      f"{r['title']}  {c(pmap.get(r.get('project_id'), ''), '2')}")
-    emit(args, [o | {"requirements": related(o, "subtask")} for o in objs], human)
+        for i, t in enumerate(trees):
+            if i: print()
+            print_tree(ctx, t)
+    emit(args, trees, human)
+
+
+def cmd_tree(args, ctx):
+    t = subtree(ctx, ctx.task(args.id), max_depth=args.depth)
+    emit(args, t, lambda: print_tree(ctx, t))
 
 
 def cmd_req_add(args, ctx):
@@ -695,7 +732,7 @@ def cmd_req_add(args, ctx):
     if args.status:
         ctx.api.auto("POST", f"/api/tasks/{t['id']}/move", {"status": args.status})
     emit(args, t | {"objective": obj["id"]},
-         lambda: print(f"requirement {c(t['id'], '36')} in {p['path']} for objective {obj['id']}: {t['title']}"))
+         lambda: print(f"task {c(t['id'], '36')} in {p['path']} under {obj['id']}: {t['title']}"))
 
 
 def cmd_link(args, ctx):
@@ -1028,10 +1065,13 @@ def main(argv=None):
     o.add_argument("--desc"); o.add_argument("--due"); o.set_defaults(fn=cmd_objective_add)
     p = add("objectives", cmd_objectives, "objectives with their requirements and progress")
     p.add_argument("-p", "--project", help="only this org/project"); p.add_argument("--all", action="store_true", help="include done ones")
-    p = add("req", None, "requirements under an objective (add)")
+    p.add_argument("--depth", type=int, default=8, help="levels of subtasks to show (default 8)")
+    p = add("tree", cmd_tree, "a task with all its subtasks, any depth")
+    p.add_argument("id"); p.add_argument("--depth", type=int, default=8)
+    p = add("req", None, "requirements under an objective or any task (add) -- nest as deep as you like")
     rsub = p.add_subparsers(dest="rcmd", metavar="SUBCOMMAND", required=True)
-    r = rsub.add_parser("add", help="add a requirement (a subtask of the objective, in any team project)", parents=[common])
-    r.add_argument("objective", metavar="OBJECTIVE_ID"); r.add_argument("title")
+    r = rsub.add_parser("add", help="add a subtask under an objective or any other task, in any team project", parents=[common])
+    r.add_argument("objective", metavar="PARENT_ID", help="the objective, or any task (nest as deep as you like)"); r.add_argument("title")
     r.add_argument("-p", "--project", help="team project (default: the objective's)")
     r.add_argument("--desc"); r.add_argument("--due"); r.add_argument("--priority"); r.add_argument("--status")
     r.add_argument("--assign", action="append", metavar="USER"); r.set_defaults(fn=cmd_req_add)
