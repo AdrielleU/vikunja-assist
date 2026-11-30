@@ -661,7 +661,7 @@ def subtree(ctx, t, depth=0, seen=None, max_depth=8):
     seen.add(t["id"])
     kids = []
     if depth < max_depth:
-        for r in related(t, "subtask"):
+        for r in sorted(related(t, "subtask"), key=lambda r: r["id"]):
             if r["id"] not in seen:
                 kids.append(subtree(ctx, ctx.task(r["id"]), depth + 1, seen, max_depth))
     return t | {"children": kids}
@@ -851,7 +851,11 @@ def cmd_hook_test(args, ctx):
     h = hook_by_ref(ctx, args.hook)
     if not h.get("url"):
         raise VkError("this hook's url is unreadable -- `vk hook edit ID --rotate`")
-    payload = args.data if args.data is not None else json.dumps({"title": "Test from vk", "message": "hello from `vk hook test`"})
+    payload = args.data if args.data is not None else json.dumps({
+        # fits both presets: generic reads title/message, claude-code reads cwd/session_id/...;
+        # a fixed session_id means repeated tests update one task instead of piling up
+        "title": "Test from vk", "message": "hello from `vk hook test`", "hook_event_name": "Test",
+        "cwd": "/vk-hook-test", "session_id": "vk-hook-test"})
     url = h["url"] + (f"/{urllib.parse.quote(args.status)}" if args.status else "")
     req = urllib.request.Request(url, method="POST", data=payload.encode(), headers={"Content-Type": "application/json"})
     try:
@@ -1134,4 +1138,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        rc = main()
+        sys.stdout.flush()
+    except BrokenPipeError:   # `vk ... | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        rc = 141
+    sys.exit(rc)

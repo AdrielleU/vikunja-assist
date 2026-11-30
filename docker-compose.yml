@@ -66,7 +66,7 @@ x-vikunja-env: &vikunja-env
 
 services:
   vikunja:
-    image: docker.io/vikunja/vikunja:2.7.1
+    image: docker.io/vikunja/vikunja:2.8.0
     container_name: vikunja
     restart: unless-stopped
     # The image defaults to USER 1000. Under rootless podman that maps to a
@@ -97,9 +97,10 @@ services:
 
   vikunja-db:
     # Tag for humans, digest for reproducibility.
-    image: docker.io/library/postgres:17.11-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     container_name: vikunja-db
     restart: unless-stopped
+    stop_grace_period: 60s   # let Postgres finish writing and shut down cleanly (podman's default is 10 s)
     # No ports: reachable only from containers on network_container.
     networks:
       network_container:
@@ -123,9 +124,10 @@ services:
 
   vikunja-assist-db:
     # Same image as vikunja-db: one Postgres version to know and patch.
-    image: docker.io/library/postgres:17.11-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     container_name: vikunja-assist-db
     restart: unless-stopped
+    stop_grace_period: 60s   # let Postgres finish writing and shut down cleanly (podman's default is 10 s)
     networks:
       network_container:
         aliases: [vikunja-assist-db]
@@ -145,10 +147,10 @@ services:
 
   vikunja-assist:
     # Published from ./assist by .github/workflows/release.yml (push a v* tag).
-    # Bundles Vikunja's 2.7.1 CLI -- keep in step with the vikunja image above.
+    # Bundles Vikunja's 2.8.0 CLI -- keep in step with the vikunja image above.
     # Developing ./assist? Build it under this same name:
-    #   podman build -t ghcr.io/adrielleu/vikunja-assist:1.1.0 assist
-    image: ghcr.io/adrielleu/vikunja-assist:1.1.0
+    #   podman build -t ghcr.io/adrielleu/vikunja-assist:1.1.1 assist
+    image: ghcr.io/adrielleu/vikunja-assist:1.1.1
     container_name: vikunja-assist
     restart: unless-stopped
     user: "0:0"   # see vikunja: keeps ./data owned by you under rootless podman

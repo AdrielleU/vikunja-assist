@@ -14,7 +14,7 @@ keys. Runs on **podman-compose or docker compose**; every image is pinned.
 
 | Container | What it is | Runs | Port |
 |---|---|---|---|
-| `vikunja` | [Vikunja](https://vikunja.io) 2.7.1 — web UI (list / table / kanban / Gantt), REST API, MCP server | always | `VIKUNJA_PORT` (19301) |
+| `vikunja` | [Vikunja](https://vikunja.io) 2.8.0 — web UI (list / table / kanban / Gantt), REST API, MCP server | always | `VIKUNJA_PORT` (19301) |
 | `vikunja-db` | PostgreSQL 17 — Vikunja's data | always | — |
 | `vikunja-assist` | **Ours, not part of Vikunja** (`./assist`, one image). On every start: setup (admin, bot, tokens, `workspace.yml`), then the webhook rules engine, project sync and Google Calendar sync | always | `ASSIST_PORT` (19302) |
 | `vikunja-assist-db` | PostgreSQL 17 (same image as `vikunja-db`) — our data only | always | — |
@@ -467,6 +467,11 @@ org) are not visible to the admin, so automations don't run there.
   Actions publishes `ghcr.io/adrielleu/vikunja-assist:X.Y.Z`; servers get it on
   `podman-compose pull && podman rm -f vikunja-assist && podman-compose up -d`.
   To test before releasing: `podman build -t ghcr.io/adrielleu/vikunja-assist:X.Y.Z assist`.
+- **Upgrading 1.1.0 → 1.1.1** (Vikunja 2.8.0, Postgres 17.12, Node 24.22.3; `vk` fixes). No
+  `.env` changes and no migrations in our database; Vikunja migrates its own database on first
+  start. Back up first, then copy the new `docker-compose.yml` (or bump the three pins) and
+  `podman-compose pull && podman rm -f vikunja vikunja-assist && podman-compose up -d`.
+  The Postgres change is a minor release (same data format). Copy the new `cli/vk` to your computer.
 - **Upgrading 1.0.0 → 1.1.0** (inbound webhooks, statuses, objectives). No `.env` changes
   needed (`ASSIST_PUBLIC_URL` is optional) and Vikunja stays 2.7.1. Back up first
   (`scripts/backup-app.sh`), then `podman-compose pull && podman rm -f vikunja-assist &&
