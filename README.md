@@ -472,6 +472,17 @@ org) are not visible to the admin, so automations don't run there.
   start. Back up first, then copy the new `docker-compose.yml` (or bump the three pins) and
   `podman-compose pull && podman rm -f vikunja vikunja-assist && podman-compose up -d`.
   The Postgres change is a minor release (same data format). Copy the new `cli/vk` to your computer.
+  Then enable `unaccent` once (next note).
+- **`unaccent` (accent-insensitive search).** Vikunja 2.8.0 ignores accents in search ("cafe"
+  finds "café") when Postgres's `unaccent` extension is enabled in its database. Every Vikunja
+  process checks once at start with `SELECT unaccent('a')`, including each `vikunja healthcheck`
+  (every 10 s), so without the extension vikunja-db logs `function unaccent(unknown) does not
+  exist` about 330 times an hour. New installs get it from `initdb/vikunja-db.sql` (runs only
+  on an empty `data/postgres`; copy `initdb/` with `docker-compose.yml`, the mount needs it).
+  A database created before that needs it once; the errors stop at the next healthcheck, and a
+  restart of `vikunja` turns on accent-insensitive search in the running server:
+  `podman exec vikunja-db psql -U vikunja -d vikunja -c 'CREATE EXTENSION IF NOT EXISTS unaccent'`
+  then `podman restart vikunja` (log: `unaccent extension detected, search is accent-insensitive`).
 - **Upgrading 1.0.0 → 1.1.0** (inbound webhooks, statuses, objectives). No `.env` changes
   needed (`ASSIST_PUBLIC_URL` is optional) and Vikunja stays 2.7.1. Back up first
   (`scripts/backup-app.sh`), then `podman-compose pull && podman rm -f vikunja-assist &&

@@ -28,7 +28,9 @@ from their own machines. See README.md.
 - Reset a password: `./scripts/reset-password.sh <user>` (`assist/reset-password.mjs`, Vikunja CLI; prints once, saves nothing).
 - Claude Code: `./scripts/claude-mcp.sh` (admin). Work with tasks/projects through the `vikunja` MCP server, not raw curl.
 - Our DB: `assist/db.js` (MIGRATIONS list + schema_version; secrets sealed with a key from WEBHOOK_SECRET -- keep the
-  hkdf strings as they are). Never add tables to Vikunja's DB.
+  hkdf strings as they are). Never add tables to Vikunja's DB. Its one extension, `unaccent`, comes from
+  `initdb/vikunja-db.sql` (empty data dir only; older DBs: README Notes). Without it every Vikunja process,
+  each 10 s healthcheck included, makes vikunja-db log `function unaccent(unknown) does not exist`.
 - Webhook target `http://vikunja-assist:8080/webhook`; project sync removes webhooks on OLD_TARGETS (server.js).
   Sync token v2 (tokens.sync_v) has projects_webhooks.delete. Only top-level projects get the webhook: Vikunja fires
   parent webhooks for all descendants.

@@ -85,7 +85,9 @@ services:
       - ./data/vikunja/files:/app/vikunja/files:Z
     healthcheck:
       # The image is FROM scratch (no shell, no curl), but the binary ships
-      # its own `healthcheck` subcommand that makes a real HTTP request.
+      # its own `healthcheck` subcommand. Not an HTTP request: each run is a
+      # new Vikunja process (full init, own DB connection) that pings
+      # vikunja-db -- so its startup probes (unaccent) run every 10 s too.
       test: ["CMD", "/app/vikunja/vikunja", "healthcheck"]
       interval: 10s
       timeout: 5s
@@ -115,6 +117,10 @@ services:
       # ("chown: Operation not permitted") and must not run there anyway.
       # If this folder sits on a network share, set VIKUNJA_DB_DIR in .env.
       - ${VIKUNJA_DB_DIR:-./data/postgres}:/var/lib/postgresql/data:Z
+      # Runs only when the data dir is empty: enables `unaccent` (see the
+      # file). Existing databases: README, Notes. The file must exist, so
+      # copy initdb/ along with this compose file.
+      - ./initdb/vikunja-db.sql:/docker-entrypoint-initdb.d/vikunja-db.sql:ro,z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vikunja -d vikunja"]
       interval: 10s
