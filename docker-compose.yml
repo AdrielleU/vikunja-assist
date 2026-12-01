@@ -128,6 +128,9 @@ services:
       # file). Existing databases: README, Notes. The file must exist, so
       # copy initdb/ along with this compose file.
       - ./initdb/vikunja-db.sql:/docker-entrypoint-initdb.d/vikunja-db.sql:ro,z
+    # Checkpoint logging is on by default since Postgres 15: two lines every few minutes, and podman records
+    # everything Postgres writes (stderr) as an error. Real warnings, errors and start/stop lines still log.
+    command: ["postgres", "-c", "log_checkpoints=off"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vikunja -d vikunja"]
       interval: 60s   # see vikunja's healthcheck
@@ -152,6 +155,7 @@ services:
     volumes:
       # Local disk, like vikunja-db (see there).
       - ${ASSIST_DB_DIR:-./data/assist-db}:/var/lib/postgresql/data:Z
+    command: ["postgres", "-c", "log_checkpoints=off"]   # see vikunja-db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U assist -d assist"]
       interval: 60s   # see vikunja's healthcheck
