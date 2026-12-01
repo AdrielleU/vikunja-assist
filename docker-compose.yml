@@ -87,9 +87,16 @@ services:
       # The image is FROM scratch (no shell, no curl), but the binary ships
       # its own `healthcheck` subcommand. Not an HTTP request: each run is a
       # new Vikunja process (full init, own DB connection) that pings
-      # vikunja-db -- so its startup probes (unaccent) run every 10 s too.
+      # vikunja-db -- so its startup probes (unaccent) run every 60 s too.
+      # Each check is a process and four journal lines on the host (podman's
+      # health_status + 3 podman API requests); at 10 s this stack was most of
+      # the host's log volume. vikunja, vikunja-db and vikunja-assist-db: every
+      # 60 s, because compose waits for their first check (one interval after
+      # start) before starting what depends on them, so `up` after a stop takes
+      # about a minute longer than at 10 s. vikunja-assist: every 5 min,
+      # nothing waits on it. 3 misses = unhealthy.
       test: ["CMD", "/app/vikunja/vikunja", "healthcheck"]
-      interval: 10s
+      interval: 60s
       timeout: 5s
       retries: 3
       start_period: 20s
@@ -123,9 +130,9 @@ services:
       - ./initdb/vikunja-db.sql:/docker-entrypoint-initdb.d/vikunja-db.sql:ro,z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vikunja -d vikunja"]
-      interval: 10s
+      interval: 60s   # see vikunja's healthcheck
       timeout: 5s
-      retries: 10
+      retries: 3
 
 
   vikunja-assist-db:
@@ -147,9 +154,9 @@ services:
       - ${ASSIST_DB_DIR:-./data/assist-db}:/var/lib/postgresql/data:Z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U assist -d assist"]
-      interval: 10s
+      interval: 60s   # see vikunja's healthcheck
       timeout: 5s
-      retries: 10
+      retries: 3
 
   vikunja-assist:
     # Published from ./assist by .github/workflows/release.yml (push a v* tag).
@@ -180,6 +187,11 @@ services:
       WORKSPACE_FILE: /config/workspace.yml
       WEBHOOK_TARGET: http://vikunja-assist:8080/webhook
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET in .env}
+      # Seconds between project syncs (new top-level projects get the bot and
+      # our webhook; child projects never wait, their parent's webhook covers
+      # them). Also runs at start, after apply-workspace.sh, and on demand:
+      # scripts/assist.sh sync. Each pass is a few API calls per project.
+      SYNC_INTERVAL: ${SYNC_INTERVAL:-1800}
       ASSIST_DB_HOST: vikunja-assist-db
       ASSIST_DB_PASSWORD: ${ASSIST_DB_PASSWORD:?set ASSIST_DB_PASSWORD in .env}
       # Base of inbound hook URLs; empty = the address the caller used.
@@ -196,7 +208,7 @@ services:
       - ./data/assist:/data:Z
     healthcheck:
       test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/health"]
-      interval: 30s
+      interval: 5m   # see vikunja's healthcheck
       timeout: 5s
       retries: 3
       start_period: 240s   # setup runs first (waits up to 3 min for Vikunja)

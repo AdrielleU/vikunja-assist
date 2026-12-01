@@ -30,8 +30,13 @@ from their own machines. See README.md.
 - Our DB: `assist/db.js` (MIGRATIONS list + schema_version; secrets sealed with a key from WEBHOOK_SECRET -- keep the
   hkdf strings as they are). Never add tables to Vikunja's DB. Its one extension, `unaccent`, comes from
   `initdb/vikunja-db.sql` (empty data dir only; older DBs: README Notes). Without it every Vikunja process,
-  each 10 s healthcheck included, makes vikunja-db log `function unaccent(unknown) does not exist`.
+  each healthcheck included, makes vikunja-db log `function unaccent(unknown) does not exist`.
+- Healthcheck intervals are deliberate (each check is 4 journal lines on the host: health_status + 3 podman API
+  requests; 10 s was most of its log volume): 60 s for vikunja, vikunja-db, vikunja-assist-db (compose waits for
+  their first check at start), 5 min for vikunja-assist (nothing waits on it).
 - Webhook target `http://vikunja-assist:8080/webhook`; project sync removes webhooks on OLD_TARGETS (server.js).
+  Sync runs at start, every SYNC_INTERVAL s (compose default 1800; server.js's own default is 60), after
+  apply-workspace.sh, and on demand via `POST /sync` (`scripts/assist.sh sync`).
   Sync token v2 (tokens.sync_v) has projects_webhooks.delete. Only top-level projects get the webhook: Vikunja fires
   parent webhooks for all descendants.
 - Google Calendar sync: `assist/google.js` (one way Vikunja -> Google; open + due + assigned-to-me tasks; matched by

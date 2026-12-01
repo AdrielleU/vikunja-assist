@@ -431,8 +431,11 @@ restart, no rebuild). Without that file the built-in `assist/rules.js` is used:
 Each rule is `{ name, on, when(ctx), then(ctx) }` — see the header of
 `rules.js`; API helpers are in `assist/vikunja.js`. Changes made by the bot
 never trigger rules, so they cannot loop. Every top-level project (each org, and
-anything else the admin can see) is wired up automatically within a minute;
-child projects are covered by their parent's webhook.
+anything else the admin can see) is wired up automatically: when vikunja-assist
+starts, after `scripts/apply-workspace.sh`, and every 30 minutes
+(`SYNC_INTERVAL` in `.env`, seconds). Made one in Vikunja and need it now? Run
+`scripts/assist.sh sync`. Child projects never wait: their parent's webhook
+covers them.
 
 ```bash
 scripts/assist.sh status     # health, bot, database, last project sync
@@ -476,8 +479,8 @@ org) are not visible to the admin, so automations don't run there.
 - **`unaccent` (accent-insensitive search).** Vikunja 2.8.0 ignores accents in search ("cafe"
   finds "café") when Postgres's `unaccent` extension is enabled in its database. Every Vikunja
   process checks once at start with `SELECT unaccent('a')`, including each `vikunja healthcheck`
-  (every 10 s), so without the extension vikunja-db logs `function unaccent(unknown) does not
-  exist` about 330 times an hour. New installs get it from `initdb/vikunja-db.sql` (runs only
+  (every minute; it used to be every 10 s), so without the extension vikunja-db logs `function
+  unaccent(unknown) does not exist` with every check. New installs get it from `initdb/vikunja-db.sql` (runs only
   on an empty `data/postgres`; copy `initdb/` with `docker-compose.yml`, the mount needs it).
   A database created before that needs it once; the errors stop at the next healthcheck, and a
   restart of `vikunja` turns on accent-insensitive search in the running server:
