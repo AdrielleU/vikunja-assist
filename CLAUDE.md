@@ -31,9 +31,10 @@ from their own machines. See README.md.
   hkdf strings as they are). Never add tables to Vikunja's DB. Its one extension, `unaccent`, comes from
   `initdb/vikunja-db.sql` (empty data dir only; older DBs: README Notes). Without it every Vikunja process,
   each healthcheck included, makes vikunja-db log `function unaccent(unknown) does not exist`.
-- Healthcheck intervals are deliberate (each check is 4 journal lines on the host: health_status + 3 podman API
-  requests; 10 s was most of its log volume): 60 s for vikunja, vikunja-db, vikunja-assist-db (compose waits for
-  their first check at start), 5 min for vikunja-assist (nothing waits on it).
+- Healthcheck intervals are deliberate (each check is a journal line on the host; 10 s was most of its log volume):
+  60 s for vikunja-db and vikunja-assist-db (compose waits for their first check at start; longer would push `up`
+  past restart-apps.sh / backup-stacks.sh's 300 s limit), 5 min for vikunja and vikunja-assist (nothing waits on
+  them: vikunja-assist depends on vikunja with `service_started`, and setup.mjs waits for Vikunja itself).
 - Webhook target `http://vikunja-assist:8080/webhook`; project sync removes webhooks on OLD_TARGETS (server.js).
   Sync runs at start, every SYNC_INTERVAL s (compose default 1800; server.js's own default is 60), after
   apply-workspace.sh, and on demand via `POST /sync` (`scripts/assist.sh sync`).

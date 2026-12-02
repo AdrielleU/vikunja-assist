@@ -88,15 +88,17 @@ services:
       # its own `healthcheck` subcommand. Not an HTTP request: each run is a
       # new Vikunja process (full init, own DB connection) that pings
       # vikunja-db -- so its startup probes (unaccent) run every 60 s too.
-      # Each check is a process and four journal lines on the host (podman's
-      # health_status + 3 podman API requests); at 10 s this stack was most of
-      # the host's log volume. vikunja, vikunja-db and vikunja-assist-db: every
-      # 60 s, because compose waits for their first check (one interval after
-      # start) before starting what depends on them, so `up` after a stop takes
-      # about a minute longer than at 10 s. vikunja-assist: every 5 min,
-      # nothing waits on it. 3 misses = unhealthy.
+      # Each check is a process and a journal line on the host (podman's
+      # health_status); at 10 s this stack was most of the host's log volume.
+      # vikunja and vikunja-assist: every 5 min -- nothing waits for their first
+      # check (vikunja-assist starts once vikunja has started, and its setup
+      # waits for Vikunja itself and retries). vikunja-db and vikunja-assist-db:
+      # every 60 s, because compose waits for their first check (one interval
+      # after start) before starting what depends on them; at 5 min `up` would
+      # take 5+ min and run past restart-apps.sh / backup-stacks.sh's 300 s
+      # limit. 3 misses = unhealthy.
       test: ["CMD", "/app/vikunja/vikunja", "healthcheck"]
-      interval: 60s
+      interval: 5m
       timeout: 5s
       retries: 3
       start_period: 20s
@@ -218,7 +220,9 @@ services:
       start_period: 240s   # setup runs first (waits up to 3 min for Vikunja)
     depends_on:
       vikunja:
-        condition: service_healthy
+        # started, not healthy: at a 5 min interval, waiting for vikunja's first
+        # check would hold `up` for 5 min. setup.mjs waits for Vikunja anyway.
+        condition: service_started
       vikunja-assist-db:
         condition: service_healthy
 
