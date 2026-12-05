@@ -58,7 +58,7 @@ from their own machines. See README.md.
 - Never print or commit `.env`, `data/` (tokens, passwords) or `.mcp.json`.
 - `--force-recreate` fails with `container_name:` set — use `podman rm -f <c> && podman-compose up -d`.
 
-## Standard compliance (development-standard Rev 4, checked 2026-12-05 by scripts-dev/linux/compliance-check.sh)
+## Standard compliance (development-standard Rev 5, checked 2026-12-05 by development-standard/tools/compliance-check.sh)
 <!-- [x] met · [~] partly · [ ] gap · [-] n/a · [?] check by hand. Edit notes on [?]/[-] lines; the script keeps them. -->
 - [x] 1.1 README.md says what the project is, who uses it, how to run it… — README present
 - [x] 1.2 CLAUDE.md holds the project's exact commands (setup, check,… — CLAUDE.md imports the standard
