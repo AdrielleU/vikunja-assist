@@ -168,8 +168,8 @@ services:
     # Published from ./assist by .github/workflows/release.yml (push a v* tag).
     # Bundles Vikunja's 2.8.0 CLI -- keep in step with the vikunja image above.
     # Developing ./assist? Build it under this same name:
-    #   podman build -t ghcr.io/adrielleu/vikunja-assist:1.1.1 assist
-    image: ghcr.io/adrielleu/vikunja-assist:1.1.1
+    #   podman build -t ghcr.io/adrielleu/vikunja-assist:1.1.2 assist
+    image: ghcr.io/adrielleu/vikunja-assist:1.1.2
     container_name: vikunja-assist
     restart: unless-stopped
     user: "0:0"   # see vikunja: keeps ./data owned by you under rootless podman
